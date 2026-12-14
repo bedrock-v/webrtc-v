@@ -1,0 +1,319 @@
+module mdns
+
+import net
+import sync
+import time
+import webrtc.internal.codec
+import webrtc.netaddr
+import webrtc.transport
+
+// The responder half of RFC 8828: registering a name and answering the queries
+// for it.
+//
+// resolve() learns a peer's address from its name. This is the other direction,
+// so this end can signal a name instead of its addresses and still be reached:
+// the name is answered only on the local segment, which is exactly the set of
+// peers that could have used the address anyway.
+//
+// A name is registered with the addresses it stands for, and the responder
+// answers A and AAAA queries for it with those addresses. It answers a query
+// from the multicast group unless the querier asked for a unicast response, in
+// which case the reply goes straight back to it - which is also what makes the
+// responder testable without joining the group at all.
+
+// record_ttl is how long an answer may be cached. RFC 6762 section 10 suggests
+// 120 seconds for records that are not expected to change, which a registered
+// name is not: it lives as long as the responder.
+pub const record_ttl = u32(120)
+
+// cache_flush_bit tells the querier that this record replaces anything it
+// cached earlier for the name, rather than adding to it. A responder is the
+// authority on its own name, so every answer it sends is a replacement.
+const cache_flush_bit = u16(0x8000)
+
+// type_any asks for every record type a name has.
+const type_any = u16(255)
+
+// multicast_dns_port is where the group listens.
+pub const multicast_dns_port = 5353
+
+// ResponderConfig configures a Responder.
+pub struct ResponderConfig {
+pub:
+	// port is the UDP port to bind. Zero lets the kernel choose, which is what a
+	// test wants; the real responder uses 5353.
+	port u16 = multicast_dns_port
+	// ttl is the time to live put on every answer.
+	ttl u32 = record_ttl
+}
+
+// Responder answers multicast DNS queries for the names registered with it.
+pub struct Responder {
+pub:
+	port u16
+	ttl  u32
+mut:
+	conn &net.UdpConn = unsafe { nil }
+	// names maps a lower-cased name, without its trailing dot, to the
+	// addresses it stands for.
+	names map[string][]netaddr.IpAddr
+	mu    &sync.Mutex = sync.new_mutex()
+	// closed is read by the answer thread and written by close, so it is
+	// guarded rather than a plain bool.
+	closed  bool
+	started bool
+	thread  ?thread
+}
+
+// Responder.new binds the socket the responder answers on.
+//
+// The bind is separate from start() so a caller learns about a port it cannot
+// have before it registers anything.
+pub fn Responder.new(config ResponderConfig) !&Responder {
+	mut conn := net.listen_udp('0.0.0.0:${config.port}') or {
+		return MdnsError{
+			reason: .transport
+			detail: 'binding the responder socket on port ${config.port}: ${err.msg()}'
+		}
+	}
+	bound := transport.local_addr(conn) or {
+		conn.close() or {}
+		return MdnsError{
+			reason: .transport
+			detail: 'reading the bound responder address: ${err.msg()}'
+		}
+	}
+	return &Responder{
+		port: bound.port
+		ttl:  config.ttl
+		conn: conn
+	}
+}
+
+// register adds addresses to a name. A name registered twice keeps both sets,
+// so a caller can register one address per interface as it discovers them.
+pub fn (mut r Responder) register(name string, addresses []netaddr.IpAddr) ! {
+	if !is_local_name(name) {
+		return MdnsError{
+			reason: .not_local
+			detail: '"${name}" is not a .local name'
+		}
+	}
+	for address in addresses {
+		if !address.is_valid() {
+			return MdnsError{
+				reason: .bad_name
+				detail: 'invalid address for "${name}": ${address}'
+			}
+		}
+	}
+	key := name.trim_right('.').to_lower()
+	r.mu.lock()
+	mut existing := r.names[key] or { []netaddr.IpAddr{} }
+	existing << addresses
+	r.names[key] = existing
+	r.mu.unlock()
+}
+
+// start answers queries in the background until close.
+pub fn (mut r Responder) start() {
+	r.mu.lock()
+	if r.started || r.closed {
+		r.mu.unlock()
+		return
+	}
+	r.started = true
+	r.mu.unlock()
+	r.thread = spawn r.run()
+}
+
+// run reads and answers until the socket is closed.
+fn (mut r Responder) run() {
+	group := multicast_address() or { return }
+	for {
+		r.mu.lock()
+		closed := r.closed
+		r.mu.unlock()
+		if closed {
+			return
+		}
+
+		mut conn := r.conn
+		conn.set_read_timeout(200 * time.millisecond)
+		mut buf := []u8{len: max_response}
+		n, peer := conn.read(mut buf) or { continue }
+		if n <= 0 {
+			continue
+		}
+		answer, unicast := r.answer(buf[..n])
+		if answer.len == 0 {
+			continue
+		}
+		destination := if unicast { peer } else { group }
+		conn.write_to(destination, answer) or {}
+	}
+}
+
+// multicast_address is the group and port a query or a multicast answer goes
+// to. It is a helper because both run and close need it, and an unparseable
+// literal is a programming error rather than a runtime condition.
+fn multicast_address() ?net.Addr {
+	group := netaddr.SocketAddr.parse(multicast_group_v4) or { return none }
+	return transport.socket_addr_to_net(group) or { return none }
+}
+
+// answer builds the response to a query, and reports whether it must be sent
+// unicast. A query from a legacy port, or one that sets the unicast-response
+// bit, is answered directly; everything else goes to the group (RFC 6762
+// section 6.7).
+fn (r &Responder) answer(datagram []u8) ([]u8, bool) {
+	mut reader := codec.Reader.new(datagram)
+	id := reader.u16('transaction id') or { return []u8{}, false }
+	flags := reader.u16('flags') or { return []u8{}, false }
+	// Only a standard query is answered. A response looping back to us is not.
+	if flags & 0x8000 != 0 || (flags >> 11) & 0xf != 0 {
+		return []u8{}, false
+	}
+	questions := reader.u16('question count') or { return []u8{}, false }
+	_ := reader.u16('answer count') or { return []u8{}, false }
+	_ := reader.u16('authority count') or { return []u8{}, false }
+	_ := reader.u16('additional count') or { return []u8{}, false }
+
+	mut asked := []Question{}
+	mut unicast := false
+	for _ in 0 .. questions {
+		name := read_name(mut reader) or { return []u8{}, false }
+		qtype := reader.u16('question type') or { return []u8{}, false }
+		qclass := reader.u16('question class') or { return []u8{}, false }
+		// The top bit of the class is the unicast-response bit, not part of
+		// the class itself.
+		if qclass & unicast_response_bit != 0 {
+			unicast = true
+		}
+		if qclass & ~unicast_response_bit != class_in {
+			continue
+		}
+		key := name.trim_right('.').to_lower()
+		r.mu.lock()
+		addresses := r.names[key] or { []netaddr.IpAddr{} }
+		r.mu.unlock()
+		if addresses.len == 0 {
+			continue
+		}
+		for address in addresses {
+			if qtype != type_any && qtype != record_type_for(address.family) {
+				continue
+			}
+			asked << Question{
+				name:    name
+				address: address
+			}
+		}
+	}
+	if asked.len == 0 {
+		return []u8{}, false
+	}
+
+	// RFC 6762 section 18.1: a multicast response carries a zero id, because
+	// nothing matches on it; a unicast one echoes the query's id so it can be
+	// matched like an ordinary DNS reply.
+	mut w := codec.Writer.new()
+	w.u16(if unicast { id } else { u16(0) })
+	w.u16(0x8400) // a response, authoritative
+	w.u16(0) // no questions echoed
+	w.u16(u16(asked.len))
+	w.u16(0)
+	w.u16(0)
+	for question in asked {
+		w.bytes(encode_name(question.name) or { continue })
+		w.u16(record_type_for(question.address.family))
+		w.u16(class_in | cache_flush_bit)
+		w.u32(r.ttl)
+		w.u16(u16(question.address.octets.len))
+		w.bytes(question.address.octets)
+	}
+	return w.buf, unicast || r.is_legacy_port()
+}
+
+// is_legacy_port reports whether the responder was bound away from the
+// multicast port, which is the case in a test and nowhere else. A response to
+// a querier that cannot be listening on 5353 has to be unicast, because it
+// would never hear the group.
+fn (r &Responder) is_legacy_port() bool {
+	return r.port != multicast_dns_port
+}
+
+// Question is one record to put in a response.
+struct Question {
+	name    string
+	address netaddr.IpAddr
+}
+
+// record_type_for maps an address family to the DNS record type that carries
+// it.
+fn record_type_for(family netaddr.Family) u16 {
+	return match family {
+		.ipv4 { type_a }
+		.ipv6 { type_aaaa }
+	}
+}
+
+// close sends a goodbye for every registered name and stops answering.
+//
+// RFC 6762 section 10.1: a record that is going away is announced with a time
+// to live of zero, so peers drop it now rather than after it expires.
+pub fn (mut r Responder) close() {
+	r.mu.lock()
+	if r.closed {
+		r.mu.unlock()
+		return
+	}
+	r.closed = true
+	// A responder on an ephemeral port is a test fixture: there is nobody on
+	// the group to say goodbye to.
+	goodbyes := if r.port == multicast_dns_port { r.goodbye_packets() } else { [][]u8{} }
+	r.mu.unlock()
+
+	mut conn := r.conn
+	if goodbyes.len > 0 {
+		if group := multicast_address() {
+			for packet in goodbyes {
+				conn.write_to(group, packet) or {}
+			}
+		}
+	}
+	conn.close() or {}
+	if handle := r.thread {
+		handle.wait()
+		r.thread = none
+	}
+}
+
+// goodbye_packets builds one packet per registered name, with a zero time to
+// live for each address. The caller holds the mutex.
+fn (r &Responder) goodbye_packets() [][]u8 {
+	mut packets := [][]u8{}
+	for name, addresses in r.names {
+		if addresses.len == 0 {
+			continue
+		}
+		mut w := codec.Writer.new()
+		w.u16(0)
+		w.u16(0x8400)
+		w.u16(0)
+		w.u16(u16(addresses.len))
+		w.u16(0)
+		w.u16(0)
+		for address in addresses {
+			encoded := encode_name(name) or { continue }
+			w.bytes(encoded)
+			w.u16(record_type_for(address.family))
+			w.u16(class_in | cache_flush_bit)
+			w.u32(0)
+			w.u16(u16(address.octets.len))
+			w.bytes(address.octets)
+		}
+		packets << w.buf
+	}
+	return packets
+}

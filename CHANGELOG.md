@@ -11,6 +11,13 @@ breaking changes are listed under **Changed** with a migration note.
 
 ### Added
 
+- **`mdns`**: `mdns.Responder` answers A and AAAA queries for a registered
+  `.local` name, so an application can signal a name rather than its addresses.
+  A query is answered unicast when the querier sets the unicast-response bit
+  (or asks from a non-5353 port) and multicast otherwise, and closing the
+  responder announces every name with a zero TTL as RFC 6762 section 10.1
+  requires. It is not wired into ICE gathering yet: candidates still carry
+  addresses.
 - **`sctp`**: message interleaving (RFC 8260). I-DATA and I-FORWARD-TSN are
   offered in the supported extensions of INIT and INIT ACK and used when the
   peer offers them too, with fragments of different streams sent in turn. A peer

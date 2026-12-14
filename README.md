@@ -39,7 +39,7 @@ The design goals, in the order they are traded off:
 | `stun`        | RFC 8489, RFC 5389                  | ✅ Complete, passes the RFC 5769 vectors |
 | `stunclient`  | STUN over UDP with retransmission   | ✅ Complete |
 | `turn`        | RFC 8656 client                     | ✅ Complete for UDP |
-| `mdns`        | RFC 8828 candidate resolution       | ✅ Resolver only |
+| `mdns`        | RFC 8828 candidate resolution       | ✅ Resolver and responder |
 | `sdp`         | RFC 8866 + the WebRTC attributes    | ✅ Complete |
 | `rtp`         | RFC 3550, RFC 8285                  | ✅ Complete |
 | `rtcp`        | RFC 3550, 4585, 5104, REMB, TWCC    | ✅ Complete |
