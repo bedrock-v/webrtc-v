@@ -16,7 +16,9 @@ breaking changes are listed under **Changed** with a migration note.
   A query is answered unicast when the querier sets the unicast-response bit
   (or asks from a non-5353 port) and multicast otherwise, and closing the
   responder announces every name with a zero TTL as RFC 6762 section 10.1
-  requires.
+  requires. It binds the multicast DNS port with the reuse options set before
+  the bind, joins the group and sets the multicast TTL, so it hears queries
+  without relying on a system responder having joined the group already.
 - **`ice`**, **`webrtc`**: `mdns_host_candidates` (or
   `Configuration.ice_mdns_candidates`) signals host candidates by a random
   `.local` name registered with the responder instead of by their addresses
