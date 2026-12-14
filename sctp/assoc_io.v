@@ -110,14 +110,23 @@ fn (mut a Association) handle_chunk(chunk RawChunk) ! {
 		.cookie_ack {
 			a.handle_cookie_ack()
 		}
-		.data {
-			a.handle_data(unmarshal_data(chunk.flags, chunk.value)!)!
+		.data, .i_data {
+			if (typ == .i_data) != a.interleaving {
+				a.abort('unexpected ${typ} chunk')
+				return
+			}
+			a.handle_data(decode_data(chunk.flags, chunk.value, a.interleaving)!)!
 		}
 		.sack {
 			a.handle_sack(unmarshal_sack(chunk.value)!)
 		}
-		.forward_tsn {
-			a.handle_forward_tsn(unmarshal_forward_tsn(chunk.value)!)
+		.forward_tsn, .i_forward_tsn {
+			if (typ == .i_forward_tsn) != a.interleaving
+				|| (a.interleaving && (!a.config.partial_reliability || !a.peer_supports_forward_tsn)) {
+				a.abort('unexpected ${typ} chunk')
+				return
+			}
+			a.handle_forward_tsn(decode_forward_tsn(chunk.value, a.interleaving)!)
 		}
 		.heartbeat {
 			// Echo the payload back unchanged; that is the whole protocol.
@@ -204,7 +213,7 @@ fn (mut a Association) maybe_shutdown() {
 	if a.state != .shutdown_pending {
 		return
 	}
-	if a.pending.len > 0 || a.inflight.len > 0 {
+	if a.pending.len > 0 || a.inflight.len > 0 || a.stream_queues.len > 0 {
 		return
 	}
 	a.queue_outbound(RawChunk{

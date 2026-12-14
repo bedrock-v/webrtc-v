@@ -50,6 +50,10 @@ mut:
 	// ready holds complete ordered messages that arrived early and are waiting
 	// for their predecessors.
 	ready map[u16]Message
+	// The I-DATA counterparts, keyed by message identifier.
+	next_mid    u32
+	partial_mid map[u64]PartialMessage
+	ready_mid   map[u32]Message
 }
 
 // PartialMessage accumulates the fragments of one message.
@@ -66,11 +70,16 @@ mut:
 fn (mut s InboundStream) reset() {
 	s.partial.clear()
 	s.ready.clear()
+	s.partial_mid.clear()
+	s.ready_mid.clear()
 }
 
 // accept folds one DATA chunk into the stream and returns any messages that
 // became deliverable.
 fn (mut s InboundStream) accept(data Data, max_message_size int) ![]Message {
+	if data.interleaved {
+		return s.accept_interleaved(data, max_message_size)
+	}
 	// A message that arrives whole is the common case and needs no buffering.
 	if data.beginning && data.end {
 		if data.user_data.len > max_message_size {
@@ -210,6 +219,20 @@ struct OutboundStream {
 mut:
 	identifier    u16
 	next_sequence u16
+	// I-DATA numbers ordered and unordered messages separately (RFC 8260 section 2.1).
+	next_ordered_mid   u32
+	next_unordered_mid u32
+}
+
+fn (mut s OutboundStream) next_message_identifier(ordered bool) u32 {
+	if ordered {
+		mid := s.next_ordered_mid
+		s.next_ordered_mid++
+		return mid
+	}
+	mid := s.next_unordered_mid
+	s.next_unordered_mid++
+	return mid
 }
 
 // next_sequence_number returns the number for the next ordered message.

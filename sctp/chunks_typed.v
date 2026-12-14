@@ -27,6 +27,7 @@ pub const param_forward_tsn_supported = u16(0xC000)
 // the TSN, the stream identifier and sequence number, and the payload protocol
 // identifier.
 pub const data_chunk_fixed_size = 12
+const i_data_chunk_fixed_size = 16
 
 // DATA chunk flags. The bits are the low three of the flags byte
 // (RFC 4960 section 3.3.1).
@@ -191,13 +192,18 @@ pub fn (i &Init) supports_forward_tsn() bool {
 	return find_parameter(i.parameters, param_forward_tsn_supported) != none
 }
 
+fn (i &Init) supports_extension(typ ChunkType) bool {
+	extensions := find_parameter(i.parameters, param_supported_extensions) or { return false }
+	return u8(typ) in extensions.value
+}
+
 // state_cookie returns the opaque cookie from an INIT_ACK.
 pub fn (i &Init) state_cookie() ?[]u8 {
 	parameter := find_parameter(i.parameters, param_state_cookie)?
 	return parameter.value
 }
 
-// Data is the body of a DATA chunk (RFC 4960 section 3.3.1).
+// Data carries a user message or one of its fragments.
 pub struct Data {
 pub mut:
 	// tsn is the transmission sequence number, which orders and acknowledges
@@ -207,7 +213,10 @@ pub mut:
 	stream_identifier u16
 	// stream_sequence_number orders messages within an ordered stream. It is
 	// meaningless when unordered is set.
-	stream_sequence_number u16
+	stream_sequence_number   u16
+	interleaved              bool
+	message_identifier       u32
+	fragment_sequence_number u32
 	// payload_protocol_identifier tells the receiver what the bytes are.
 	payload_protocol_identifier u32
 	user_data                   []u8
@@ -238,6 +247,16 @@ fn (d Data) flags() u8 {
 	return flags
 }
 
+fn (d Data) chunk_type() u8 {
+	return u8(if d.interleaved { ChunkType.i_data } else { ChunkType.data })
+}
+
+// same_message reports whether two interleaved fragments belong to one message.
+fn (d Data) same_message(other Data) bool {
+	return d.stream_identifier == other.stream_identifier && d.unordered == other.unordered
+		&& d.message_identifier == other.message_identifier
+}
+
 fn (d Data) marshal() ![]u8 {
 	if d.user_data.len == 0 {
 		// RFC 4960 section 3.3.1 forbids an empty DATA chunk; a peer that
@@ -246,21 +265,39 @@ fn (d Data) marshal() ![]u8 {
 			detail: 'a DATA chunk must carry at least one byte'
 		}
 	}
-	mut w := codec.Writer.with_capacity(12 + d.user_data.len)
+	mut w := codec.Writer.with_capacity(i_data_chunk_fixed_size + d.user_data.len)
 	w.u32(d.tsn)
 	w.u16(d.stream_identifier)
-	w.u16(d.stream_sequence_number)
-	w.u32(d.payload_protocol_identifier)
+	if d.interleaved {
+		w.u16(0)
+		w.u32(d.message_identifier)
+		w.u32(if d.beginning { d.payload_protocol_identifier } else { d.fragment_sequence_number })
+	} else {
+		w.u16(d.stream_sequence_number)
+		w.u32(d.payload_protocol_identifier)
+	}
 	w.bytes(d.user_data)
 	return w.buf
 }
 
 fn unmarshal_data(flags u8, value []u8) !Data {
+	return decode_data(flags, value, false)
+}
+
+fn decode_data(flags u8, value []u8, interleaved bool) !Data {
 	mut r := codec.Reader.new(value)
 	tsn := r.u32('TSN') or { return short('DATA') }
 	stream_identifier := r.u16('stream identifier') or { return short('DATA') }
 	stream_sequence := r.u16('stream sequence') or { return short('DATA') }
-	ppid := r.u32('payload protocol identifier') or { return short('DATA') }
+	mid := if interleaved { r.u32('MID') or { return short('I-DATA') } } else { u32(0) }
+	field := r.u32('PPID or FSN') or { return short('DATA') }
+	has_fsn := interleaved && flags & data_flag_beginning == 0
+	if has_fsn && (field == 0 || field >= max_reassembly_fragments) {
+		return DecodeError{
+			reason: .bad_value
+			detail: 'invalid fragment sequence number ${field}'
+		}
+	}
 	user_data := r.rest()
 
 	if user_data.len == 0 {
@@ -272,8 +309,11 @@ fn unmarshal_data(flags u8, value []u8) !Data {
 	return Data{
 		tsn:                         tsn
 		stream_identifier:           stream_identifier
-		stream_sequence_number:      stream_sequence
-		payload_protocol_identifier: ppid
+		stream_sequence_number:      if interleaved { u16(0) } else { stream_sequence }
+		interleaved:                 interleaved
+		message_identifier:          mid
+		fragment_sequence_number:    if has_fsn { field } else { u32(0) }
+		payload_protocol_identifier: if has_fsn { u32(0) } else { field }
 		user_data:                   user_data
 		beginning:                   flags & data_flag_beginning != 0
 		end:                         flags & data_flag_end != 0
@@ -374,6 +414,7 @@ fn unmarshal_sack(value []u8) !Sack {
 pub struct ForwardTsn {
 pub mut:
 	new_cumulative_tsn u32
+	interleaved        bool
 	// streams carries, for each affected ordered stream, the sequence number to
 	// skip to. Without it an ordered stream would stall on the gap.
 	streams []ForwardTsnStream
@@ -381,8 +422,10 @@ pub mut:
 
 pub struct ForwardTsnStream {
 pub:
-	identifier      u16
-	sequence_number u16
+	identifier         u16
+	sequence_number    u16
+	unordered          bool
+	message_identifier u32
 }
 
 fn (f ForwardTsn) marshal() ![]u8 {
@@ -390,25 +433,43 @@ fn (f ForwardTsn) marshal() ![]u8 {
 	w.u32(f.new_cumulative_tsn)
 	for stream in f.streams {
 		w.u16(stream.identifier)
-		w.u16(stream.sequence_number)
+		if f.interleaved {
+			w.u16(u16(stream.unordered))
+			w.u32(stream.message_identifier)
+		} else {
+			w.u16(stream.sequence_number)
+		}
 	}
 	return w.buf
 }
 
 fn unmarshal_forward_tsn(value []u8) !ForwardTsn {
+	return decode_forward_tsn(value, false)
+}
+
+fn decode_forward_tsn(value []u8, interleaved bool) !ForwardTsn {
 	mut r := codec.Reader.new(value)
 	new_cumulative := r.u32('new cumulative TSN') or { return short('FORWARD_TSN') }
+	if interleaved && r.remaining() % 8 != 0 {
+		return DecodeError{
+			reason: .bad_length
+			detail: 'incomplete I-FORWARD-TSN stream entry'
+		}
+	}
 	mut streams := []ForwardTsnStream{}
 	for r.remaining() >= 4 {
 		identifier := r.u16('stream identifier')!
 		sequence := r.u16('stream sequence')!
 		streams << ForwardTsnStream{
-			identifier:      identifier
-			sequence_number: sequence
+			identifier:         identifier
+			sequence_number:    if interleaved { u16(0) } else { sequence }
+			unordered:          interleaved && sequence & 1 != 0
+			message_identifier: if interleaved { r.u32('MID')! } else { u32(0) }
 		}
 	}
 	return ForwardTsn{
 		new_cumulative_tsn: new_cumulative
+		interleaved:        interleaved
 		streams:            streams
 	}
 }

@@ -114,6 +114,9 @@ fn (mut a Association) send_init() ! {
 
 // handle_init answers a peer's INIT. The caller must hold the mutex.
 fn (mut a Association) handle_init(init Init) ! {
+	if a.state !in [.closed, .cookie_wait] {
+		return
+	}
 	// A cookie the peer must echo back. RFC 4960 makes this a self-contained
 	// authenticated blob so a server can stay stateless under flood; here the
 	// association already exists behind an authenticated DTLS connection with
@@ -123,7 +126,7 @@ fn (mut a Association) handle_init(init Init) ! {
 
 	a.peer_verification_tag = init.initiate_tag
 	a.peer_receive_window = init.advertised_receiver_window
-	a.peer_supports_forward_tsn = init.supports_forward_tsn()
+	a.negotiate_extensions(init)
 	// Everything below the peer's initial TSN counts as already received, so
 	// the first data chunk closes the gap rather than opening one.
 	a.last_received_tsn = init.initial_tsn - 1
@@ -159,7 +162,7 @@ fn (mut a Association) handle_init_ack(init Init) ! {
 
 	a.peer_verification_tag = init.initiate_tag
 	a.peer_receive_window = init.advertised_receiver_window
-	a.peer_supports_forward_tsn = init.supports_forward_tsn()
+	a.negotiate_extensions(init)
 	a.last_received_tsn = init.initial_tsn - 1
 	a.set_state(.cookie_echoed)
 
@@ -278,21 +281,37 @@ fn min_u16(a u16, b u16) u16 {
 	return if a < b { a } else { b }
 }
 
-// negotiated_parameters are the INIT parameters this end offers.
-fn (a &Association) negotiated_parameters() []Parameter {
-	if !a.config.partial_reliability {
-		return []Parameter{}
+fn (mut a Association) negotiate_extensions(init Init) {
+	a.interleaving = a.config.message_interleaving && init.supports_extension(.i_data)
+	a.peer_supports_forward_tsn = if a.interleaving {
+		init.supports_extension(.i_forward_tsn)
+	} else {
+		init.supports_forward_tsn()
 	}
-	return [
-		Parameter{
-			typ:   param_forward_tsn_supported
-			value: []u8{}
-		},
-		Parameter{
+}
+
+fn (a &Association) negotiated_parameters() []Parameter {
+	mut out := []Parameter{}
+	mut extensions := []u8{}
+	if a.config.partial_reliability {
+		out << Parameter{
+			typ: param_forward_tsn_supported
+		}
+		extensions << [u8(ChunkType.forward_tsn), u8(ChunkType.reconfig)]
+	}
+	if a.config.message_interleaving {
+		extensions << u8(ChunkType.i_data)
+		if a.config.partial_reliability {
+			extensions << u8(ChunkType.i_forward_tsn)
+		}
+	}
+	if extensions.len > 0 {
+		out << Parameter{
 			typ:   param_supported_extensions
-			value: [u8(ChunkType.forward_tsn), u8(ChunkType.reconfig)]
-		},
-	]
+			value: extensions
+		}
+	}
+	return out
 }
 
 // negotiated_parameters_with_cookie is the same for an INIT ACK, which must
@@ -304,11 +323,6 @@ fn (a &Association) negotiated_parameters_with_cookie() []Parameter {
 			value: a.cookie
 		},
 	]
-	if a.config.partial_reliability {
-		out << Parameter{
-			typ:   param_forward_tsn_supported
-			value: []u8{}
-		}
-	}
+	out << a.negotiated_parameters()
 	return out
 }
