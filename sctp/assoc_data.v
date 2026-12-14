@@ -356,8 +356,9 @@ fn (mut a Association) deliver(data Data) ! {
 			identifier: data.stream_identifier
 		}
 	}
-	// Interleaving can put a later fragment beyond the forward point
-	// when another stream still has an outstanding TSN in between.
+	// Interleaving can put a later fragment beyond the forward point when another
+	// stream still has an outstanding TSN in between. If I-FORWARD-TSN skipped
+	// the message after its first fragment was lost, drop the remaining fragments.
 	if data.interleaved && !data.unordered && tsn_before(data.message_identifier, stream.next_mid) {
 		a.discharge(u32(data.user_data.len))
 		return
