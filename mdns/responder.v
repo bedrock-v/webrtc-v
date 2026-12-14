@@ -70,7 +70,7 @@ mut:
 // The bind is separate from start() so a caller learns about a port it cannot
 // have before it registers anything.
 pub fn Responder.new(config ResponderConfig) !&Responder {
-	mut conn := net.listen_udp('0.0.0.0:${config.port}') or {
+	mut conn := transport.listen_multicast(config.port) or {
 		return MdnsError{
 			reason: .transport
 			detail: 'binding the responder socket on port ${config.port}: ${err.msg()}'
@@ -110,7 +110,20 @@ pub fn (mut r Responder) register(name string, addresses []netaddr.IpAddr) ! {
 	key := name.trim_right('.').to_lower()
 	r.mu.lock()
 	mut existing := r.names[key] or { []netaddr.IpAddr{} }
-	existing << addresses
+	for address in addresses {
+		mut known := false
+		for current in existing {
+			if current.equal(address) {
+				known = true
+				break
+			}
+		}
+		// Registering one address per interface means the same address can
+		// arrive twice; a duplicate would be repeated in every answer.
+		if !known {
+			existing << address
+		}
+	}
 	r.names[key] = existing
 	r.mu.unlock()
 }
@@ -123,8 +136,10 @@ pub fn (mut r Responder) start() {
 		return
 	}
 	r.started = true
-	r.mu.unlock()
+	// The handle is saved under the same lock that close() takes, so close
+	// either sees it and waits, or runs before the thread exists at all.
 	r.thread = spawn r.run()
+	r.mu.unlock()
 }
 
 // run reads and answers until the socket is closed.
@@ -145,7 +160,7 @@ fn (mut r Responder) run() {
 		if n <= 0 {
 			continue
 		}
-		answer, unicast := r.answer(buf[..n])
+		answer, unicast := r.answer(buf[..n], peer)
 		if answer.len == 0 {
 			continue
 		}
@@ -162,11 +177,11 @@ fn multicast_address() ?net.Addr {
 	return transport.socket_addr_to_net(group) or { return none }
 }
 
-// answer builds the response to a query, and reports whether it must be sent
-// unicast. A query from a legacy port, or one that sets the unicast-response
-// bit, is answered directly; everything else goes to the group (RFC 6762
-// section 6.7).
-fn (r &Responder) answer(datagram []u8) ([]u8, bool) {
+// answer builds the response to a query from peer, and reports whether it must
+// be sent unicast. A query from a legacy port, or one whose answered question
+// sets the unicast-response bit, is answered directly; everything else goes to
+// the group (RFC 6762 section 6.7).
+fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	mut reader := codec.Reader.new(datagram)
 	id := reader.u16('transaction id') or { return []u8{}, false }
 	flags := reader.u16('flags') or { return []u8{}, false }
@@ -185,11 +200,6 @@ fn (r &Responder) answer(datagram []u8) ([]u8, bool) {
 		name := read_name(mut reader) or { return []u8{}, false }
 		qtype := reader.u16('question type') or { return []u8{}, false }
 		qclass := reader.u16('question class') or { return []u8{}, false }
-		// The top bit of the class is the unicast-response bit, not part of
-		// the class itself.
-		if qclass & unicast_response_bit != 0 {
-			unicast = true
-		}
 		if qclass & ~unicast_response_bit != class_in {
 			continue
 		}
@@ -204,6 +214,22 @@ fn (r &Responder) answer(datagram []u8) ([]u8, bool) {
 			if qtype != type_any && qtype != record_type_for(address.family) {
 				continue
 			}
+			mut known := false
+			for question in asked {
+				if question.name == name && question.address.equal(address) {
+					known = true
+					break
+				}
+			}
+			if known {
+				continue
+			}
+			// The unicast-response bit is honored only for a question this
+			// responder actually answers: a stranger's question must not
+			// decide how our reply is sent.
+			if qclass & unicast_response_bit != 0 {
+				unicast = true
+			}
 			asked << Question{
 				name:    name
 				address: address
@@ -211,6 +237,32 @@ fn (r &Responder) answer(datagram []u8) ([]u8, bool) {
 		}
 	}
 	if asked.len == 0 {
+		return []u8{}, false
+	}
+	// A querier that is not on the multicast port cannot hear the group, so
+	// its answer has to go straight back to it (RFC 6762 section 6.7).
+	unicast = unicast || (peer.port() or { 0 }) != multicast_dns_port
+
+	// The records are encoded before the header so the count is what was
+	// actually written, and the response stops at the size a datagram can hold
+	// rather than trusting the number of registered addresses.
+	mut body := codec.Writer.new()
+	mut count := 0
+	for question in asked {
+		encoded := encode_name(question.name) or { continue }
+		record_size := encoded.len + 10 + question.address.octets.len
+		if 12 + body.buf.len + record_size > max_response {
+			break
+		}
+		body.bytes(encoded)
+		body.u16(record_type_for(question.address.family))
+		body.u16(class_in | cache_flush_bit)
+		body.u32(r.ttl)
+		body.u16(u16(question.address.octets.len))
+		body.bytes(question.address.octets)
+		count++
+	}
+	if count == 0 {
 		return []u8{}, false
 	}
 
@@ -221,26 +273,11 @@ fn (r &Responder) answer(datagram []u8) ([]u8, bool) {
 	w.u16(if unicast { id } else { u16(0) })
 	w.u16(0x8400) // a response, authoritative
 	w.u16(0) // no questions echoed
-	w.u16(u16(asked.len))
+	w.u16(u16(count))
 	w.u16(0)
 	w.u16(0)
-	for question in asked {
-		w.bytes(encode_name(question.name) or { continue })
-		w.u16(record_type_for(question.address.family))
-		w.u16(class_in | cache_flush_bit)
-		w.u32(r.ttl)
-		w.u16(u16(question.address.octets.len))
-		w.bytes(question.address.octets)
-	}
-	return w.buf, unicast || r.is_legacy_port()
-}
-
-// is_legacy_port reports whether the responder was bound away from the
-// multicast port, which is the case in a test and nowhere else. A response to
-// a querier that cannot be listening on 5353 has to be unicast, because it
-// would never hear the group.
-fn (r &Responder) is_legacy_port() bool {
-	return r.port != multicast_dns_port
+	w.bytes(body.buf)
+	return w.buf, unicast
 }
 
 // Question is one record to put in a response.
@@ -269,10 +306,19 @@ pub fn (mut r Responder) close() {
 		return
 	}
 	r.closed = true
+	handle := r.thread
+	r.thread = none
 	// A responder on an ephemeral port is a test fixture: there is nobody on
 	// the group to say goodbye to.
 	goodbyes := if r.port == multicast_dns_port { r.goodbye_packets() } else { [][]u8{} }
 	r.mu.unlock()
+
+	// The answering thread stops and is waited for before the goodbye goes
+	// out. It may be in the middle of writing an answer, and an answer sent
+	// after the goodbye would resurrect a name this end just withdrew.
+	if thread := handle {
+		thread.wait()
+	}
 
 	mut conn := r.conn
 	if goodbyes.len > 0 {
@@ -283,10 +329,6 @@ pub fn (mut r Responder) close() {
 		}
 	}
 	conn.close() or {}
-	if handle := r.thread {
-		handle.wait()
-		r.thread = none
-	}
 }
 
 // goodbye_packets builds one packet per registered name, with a zero time to
