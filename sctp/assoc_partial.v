@@ -47,6 +47,7 @@ struct AbandonedChunk {
 	stream_identifier      u16
 	stream_sequence_number u16
 	unordered              bool
+	message_identifier     u32
 }
 
 // set_stream_reliability sets the delivery policy for one stream.
@@ -133,6 +134,11 @@ fn (mut a Association) should_abandon(chunk InflightChunk) bool {
 //
 // The caller must hold the mutex.
 fn (mut a Association) abandon_message(tsn u32) {
+	if a.interleaving {
+		data := a.fragment_at(tsn) or { return }
+		a.abandon_interleaved(data)
+		return
+	}
 	start := a.walk_to_message_start(tsn)
 	end := a.walk_to_message_end(tsn)
 
@@ -214,6 +220,7 @@ fn (mut a Association) abandon_chunk(tsn u32) {
 		stream_identifier:      data.stream_identifier
 		stream_sequence_number: data.stream_sequence_number
 		unordered:              data.unordered
+		message_identifier:     data.message_identifier
 	}
 }
 
@@ -261,6 +268,10 @@ fn (mut a Association) advance_forward_point() {
 // them to block - but their transmission sequence numbers still have to be
 // covered by the cumulative point.
 fn (mut a Association) queue_forward_tsn() {
+	if a.interleaving {
+		a.queue_i_forward_tsn()
+		return
+	}
 	mut highest := map[u16]u16{}
 	for tsn, chunk in a.abandoned {
 		if chunk.unordered {

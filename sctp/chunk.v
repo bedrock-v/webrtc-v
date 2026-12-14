@@ -30,18 +30,21 @@ pub enum ChunkType as u8 {
 	ecne              = 12
 	cwr               = 13
 	shutdown_complete = 14
+	i_data            = 64
 	// reconfig re-negotiates streams (RFC 6525). WebRTC uses it to close an
 	// individual data channel without tearing down the association.
-	reconfig          = 130
+	reconfig = 130
 	// forward_tsn skips over messages abandoned by partial reliability
 	// (RFC 3758). Without it, a receiver waiting for an abandoned message would
 	// stall the stream forever.
-	forward_tsn       = 192
+	forward_tsn   = 192
+	i_forward_tsn = 194
 }
 
 pub fn (t ChunkType) str() string {
 	return match t {
 		.data { 'DATA' }
+		.i_data { 'I-DATA' }
 		.init { 'INIT' }
 		.init_ack { 'INIT_ACK' }
 		.sack { 'SACK' }
@@ -58,6 +61,7 @@ pub fn (t ChunkType) str() string {
 		.shutdown_complete { 'SHUTDOWN_COMPLETE' }
 		.reconfig { 'RECONFIG' }
 		.forward_tsn { 'FORWARD_TSN' }
+		.i_forward_tsn { 'I-FORWARD-TSN' }
 	}
 }
 
@@ -78,8 +82,10 @@ fn chunk_type_from_value(v u8) ?ChunkType {
 		12 { ChunkType.ecne }
 		13 { ChunkType.cwr }
 		14 { ChunkType.shutdown_complete }
+		64 { ChunkType.i_data }
 		130 { ChunkType.reconfig }
 		192 { ChunkType.forward_tsn }
+		194 { ChunkType.i_forward_tsn }
 		else { none }
 	}
 }

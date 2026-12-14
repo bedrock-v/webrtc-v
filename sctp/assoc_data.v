@@ -67,7 +67,8 @@ pub fn (mut a Association) send(stream_identifier u16, payload_protocol_identifi
 			identifier: stream_identifier
 		}
 	}
-	sequence := if ordered { stream.next_sequence_number() } else { u16(0) }
+	sequence := if ordered && !a.interleaving { stream.next_sequence_number() } else { u16(0) }
+	mid := if a.interleaving { stream.next_message_identifier(ordered) } else { u32(0) }
 	a.outbound[stream_identifier] = stream
 
 	policy := a.reliability[stream_identifier] or { Reliability{} }
@@ -77,6 +78,12 @@ pub fn (mut a Association) send(stream_identifier u16, payload_protocol_identifi
 	}
 
 	limit := a.payload_limit()
+	if a.interleaving {
+		a.queue_interleaved(stream_identifier, ppid, mid, body, ordered, limit, deadline)
+		a.fill_congestion_window()
+		a.flush()
+		return
+	}
 	mut offset := 0
 	for offset < body.len {
 		mut chunk := body.len - offset
@@ -178,7 +185,13 @@ fn (mut a Association) fill_congestion_window() {
 	}
 	mut outstanding := a.bytes_in_flight()
 
-	for a.pending.len > 0 {
+	for {
+		if a.pending.len == 0 {
+			a.feed_interleaved()
+		}
+		if a.pending.len == 0 {
+			break
+		}
 		next := a.pending[0]
 		size := u32(next.user_data.len)
 
@@ -212,7 +225,7 @@ fn (mut a Association) fill_congestion_window() {
 			expires_at:      expires_at
 		}
 		a.control_queue << RawChunk{
-			typ:   u8(ChunkType.data)
+			typ:   next.chunk_type()
 			flags: next.flags()
 			value: next.marshal() or { continue }
 		}
@@ -627,7 +640,7 @@ fn (mut a Association) count_missing_reports(sack Sack) {
 		chunk.sent_at = time.now()
 		a.inflight[tsn] = chunk
 		a.control_queue << RawChunk{
-			typ:   u8(ChunkType.data)
+			typ:   chunk.data.chunk_type()
 			flags: chunk.data.flags()
 			value: chunk.data.marshal() or { continue }
 		}
@@ -673,7 +686,7 @@ fn (mut a Association) expire_retransmissions() {
 		chunk.missing_reports = 0
 		a.inflight[tsn] = chunk
 		a.control_queue << RawChunk{
-			typ:   u8(ChunkType.data)
+			typ:   chunk.data.chunk_type()
 			flags: chunk.data.flags()
 			value: chunk.data.marshal() or { continue }
 		}
@@ -764,7 +777,11 @@ fn (mut a Association) handle_forward_tsn(forward ForwardTsn) {
 				identifier: stream.identifier
 			}
 		}
-		messages, abandoned := inbound.skip_to(stream.sequence_number)
+		messages, abandoned := if forward.interleaved {
+			inbound.skip_message(stream.unordered, stream.message_identifier)
+		} else {
+			inbound.skip_to(stream.sequence_number)
+		}
 		a.discharge(abandoned)
 		for message in messages {
 			a.forward(message)

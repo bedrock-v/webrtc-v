@@ -9,6 +9,14 @@ breaking changes are listed under **Changed** with a migration note.
 
 ## [Unreleased]
 
+### Added
+
+- **`sctp`**: message interleaving (RFC 8260). I-DATA and I-FORWARD-TSN are
+  offered in the supported extensions of INIT and INIT ACK and used when the
+  peer offers them too, with fragments of different streams sent in turn. A peer
+  without them still gets DATA and FORWARD TSN. `message_interleaving` in the
+  association config turns the offer off.
+
 ## [0.1.5] - 2026-10-29
 
 Every agent can share one UDP port and a sender can see how much it has queued

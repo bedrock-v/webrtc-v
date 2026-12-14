@@ -130,9 +130,11 @@ pub:
 	// stream give up on a message. Turning it off makes every stream reliable
 	// whatever policy is set on it, and is here mostly so the behaviour against
 	// a peer that does not support it can be exercised.
-	partial_reliability bool           = true
-	handshake_timeout   time.Duration  = 10 * time.second
-	logger              logging.Logger = logging.nop()
+	partial_reliability bool = true
+	// message_interleaving offers RFC 8260 support to the peer.
+	message_interleaving bool           = true
+	handshake_timeout    time.Duration  = 10 * time.second
+	logger               logging.Logger = logging.nop()
 }
 
 // AssociationError is returned when an association cannot be established or
@@ -233,6 +235,7 @@ mut:
 	seen_duplicates []u32
 
 	peer_supports_forward_tsn bool
+	interleaving              bool
 	// reliability is the per-stream partial reliability policy; a stream with no
 	// entry is fully reliable.
 	reliability map[u16]Reliability
@@ -252,8 +255,14 @@ mut:
 	// Outbound queues.
 	pending  []Data
 	inflight map[u32]InflightChunk
-	// pending_bytes is how many bytes of user data each stream has in pending.
+	// pending_bytes is how many bytes of user data each stream has in pending
+	// or, with interleaving, still in its stream queue.
 	pending_bytes map[u16]u64
+	// stream_queues holds, with interleaving, fragments not yet given a TSN.
+	// They move into pending one at a time, taking turns between streams, so a
+	// large message on one stream does not hold up the others.
+	stream_queues map[u16][]QueuedData
+	stream_order  []u16
 
 	// Congestion control (RFC 4960 section 7).
 	congestion_window    u32
@@ -414,7 +423,8 @@ fn (mut a Association) payload_limit() int {
 	budget := a.transport.max_write() - packet_header_size
 	// Round down to a multiple of four, so the padded chunk still fits.
 	aligned := budget & ~3
-	limit := aligned - chunk_header_size - data_chunk_fixed_size
+	fixed := if a.interleaving { i_data_chunk_fixed_size } else { data_chunk_fixed_size }
+	limit := aligned - chunk_header_size - fixed
 	if limit < 1 {
 		return 1
 	}
