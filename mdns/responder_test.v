@@ -175,10 +175,16 @@ fn count_records(packet []u8) !(u16, int) {
 	mut reader := codec.Reader.new(packet)
 	_ := reader.u16('transaction id')!
 	_ := reader.u16('flags')!
-	_ := reader.u16('question count')!
+	questions := reader.u16('question count')!
 	announced := reader.u16('answer count')!
 	_ := reader.u16('authority count')!
 	_ := reader.u16('additional count')!
+	// A legacy reply repeats the query's questions before the records.
+	for _ in 0 .. questions {
+		_ := read_name(mut reader) or { return error('an echoed question does not decode') }
+		_ := reader.u16('question type')!
+		_ := reader.u16('question class')!
+	}
 	mut seen := 0
 	for _ in 0 .. int(announced) {
 		_ := read_name(mut reader) or { return error('a record name does not decode') }
@@ -258,4 +264,140 @@ fn test_unicast_is_decided_by_answered_questions_and_the_sender() ! {
 	legacy_peer := net.new_ip(9999, [u8(127), 0, 0, 1])
 	_, unicast3 := responder.answer(build_query([Ask{ name: 'mine.local' }]), legacy_peer)
 	assert unicast3
+}
+
+// Reply is the parsed parts of one response to a single-record query.
+struct Reply {
+	id        u16
+	questions u16
+	answers   u16
+	q_name    string
+	q_type    u16
+	q_class   u16
+	r_name    string
+	r_type    u16
+	r_class   u16
+	ttl       u32
+	rdata     []u8
+}
+
+fn parse_reply(packet []u8) !Reply {
+	mut reader := codec.Reader.new(packet)
+	id := reader.u16('transaction id')!
+	_ := reader.u16('flags')!
+	questions := reader.u16('question count')!
+	answers := reader.u16('answer count')!
+	_ := reader.u16('authority count')!
+	_ := reader.u16('additional count')!
+	mut q_name := ''
+	mut q_type := u16(0)
+	mut q_class := u16(0)
+	if questions > 0 {
+		q_name = read_name(mut reader) or { return error('the echoed question does not decode') }
+		q_type = reader.u16('question type')!
+		q_class = reader.u16('question class')!
+	}
+	r_name := read_name(mut reader) or { return error('the record name does not decode') }
+	r_type := reader.u16('record type')!
+	r_class := reader.u16('record class')!
+	ttl := reader.u32('time to live')!
+	length := reader.u16('record length')!
+	rdata := reader.bytes(int(length), 'record data')!
+	return Reply{
+		id:        id
+		questions: questions
+		answers:   answers
+		q_name:    q_name
+		q_type:    q_type
+		q_class:   q_class
+		r_name:    r_name
+		r_type:    r_type
+		r_class:   r_class
+		ttl:       ttl
+		rdata:     rdata
+	}
+}
+
+// legacy_reply asks a responder on an ephemeral port for name from an
+// ephemeral querier port, which is what a one-shot resolver looks like, and
+// parses the reply. RFC 6762 section 6.7 makes that reply a conventional DNS
+// one rather than a multicast DNS one.
+fn legacy_reply(name string, query []u8) !Reply {
+	mut responder := Responder.new(port: 0)!
+	defer {
+		responder.close()
+	}
+	responder.register(name, [netaddr.IpAddr.v4(127, 0, 0, 1)])!
+	peer := net.new_ip(9999, [u8(127), 0, 0, 1])
+	answer, unicast := responder.answer(query, peer)
+	assert unicast
+	return parse_reply(answer)!
+}
+
+fn test_a_legacy_query_is_echoed_in_the_reply() ! {
+	mut query := build_query([Ask{ name: 'legacy.local' }])
+	query[0] = 0x12
+	query[1] = 0x34
+	reply := legacy_reply('legacy.local', query)!
+	assert reply.id == 0x1234
+	assert reply.questions == 1
+	assert reply.q_name == 'legacy.local'
+	assert reply.q_type == type_a
+	assert reply.q_class == class_in
+}
+
+fn test_a_legacy_reply_does_not_set_the_cache_flush_bit() ! {
+	reply := legacy_reply('legacy.local', build_query([Ask{ name: 'legacy.local' }]))!
+	assert reply.r_class & cache_flush_bit == 0
+}
+
+fn test_a_legacy_reply_caps_the_ttl_at_ten_seconds() ! {
+	reply := legacy_reply('legacy.local', build_query([Ask{ name: 'legacy.local' }]))!
+	assert reply.ttl <= 10
+}
+
+fn test_a_unicast_reply_to_the_multicast_port_keeps_the_mdns_fields() ! {
+	mut responder := Responder.new(port: 0)!
+	defer {
+		responder.close()
+	}
+	responder.register('mine.local', [netaddr.IpAddr.v4(127, 0, 0, 1)])!
+	group_peer := net.new_ip(multicast_dns_port, [u8(127), 0, 0, 1])
+	answer, unicast := responder.answer(build_query([Ask{
+		name:    'mine.local'
+		unicast: true
+	}]), group_peer)
+	assert unicast
+	reply := parse_reply(answer)!
+	// Only a legacy reply is conventional DNS; a QU question on the mDNS
+	// port still gets an mDNS reply, with no question echoed and the normal
+	// cache-flush bit and TTL.
+	assert reply.questions == 0
+	assert reply.r_class & cache_flush_bit != 0
+	assert reply.ttl == record_ttl
+}
+
+fn test_register_after_close_is_rejected() ! {
+	mut responder := Responder.new(port: 0)!
+	responder.close()
+	mut rejected := false
+	responder.register('test-name.local', [netaddr.IpAddr.v4(127, 0, 0, 1)]) or { rejected = true }
+	assert rejected
+}
+
+fn test_goodbye_records_match_the_announced_count() ! {
+	mut responder := Responder.new(port: 0)!
+	defer {
+		responder.close()
+	}
+	responder.register('test-name.local', [netaddr.IpAddr.v4(127, 0, 0, 1)])!
+	// register only checks the .local suffix, so this name gets in even though
+	// its empty label cannot be encoded - the skip the announced count has to
+	// survive.
+	responder.register('bad..local', [netaddr.IpAddr.v4(127, 0, 0, 2)])!
+
+	packets := responder.goodbye_packets()
+	assert packets.len == 1
+	announced, seen := count_records(packets[0])!
+	assert announced == seen
 }

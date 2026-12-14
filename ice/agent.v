@@ -399,6 +399,9 @@ mut:
 	// owns_mdns_responder says whether close should close it.
 	mdns_responder      ?&mdns.Responder
 	owns_mdns_responder bool
+	// mdns_names are the names this agent registered, so close can withdraw
+	// them from a responder it shares instead of closing it.
+	mdns_names []string
 
 	inbound chan InboundPacket = chan InboundPacket{cap: max_inbound_queue}
 	data    chan []u8          = chan []u8{cap: max_data_queue}

@@ -256,20 +256,23 @@ fn (mut a Agent) open_mdns_responder() ! {
 // string means no responder is in use, which is the case unless
 // mdns_host_candidates was set.
 fn (mut a Agent) mdns_hostname(address netaddr.IpAddr) !string {
+	name := mdns_name()!
+	// The name is recorded under the same lock close takes, so a name cannot
+	// be registered just after close has collected the ones to withdraw.
 	a.mu.lock()
 	mut responder := a.mdns_responder or {
 		a.mu.unlock()
 		return ''
 	}
-	a.mu.unlock()
-
-	name := mdns_name()!
 	responder.register(name, [address]) or {
+		a.mu.unlock()
 		return AgentError{
 			reason: .no_candidates
 			detail: 'registering ${name} for ${address}: ${err.msg()}'
 		}
 	}
+	a.mdns_names << name
+	a.mu.unlock()
 	return name
 }
 

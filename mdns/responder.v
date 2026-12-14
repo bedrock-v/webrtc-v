@@ -26,6 +26,11 @@ import webrtc.transport
 // name is not: it lives as long as the responder.
 pub const record_ttl = u32(120)
 
+// legacy_ttl caps the records in a legacy unicast reply. RFC 6762 section 6.7
+// asks for at most ten seconds: the querier is a simple resolver without the
+// cache coherency mechanisms that keep a longer TTL honest.
+const legacy_ttl = u32(10)
+
 // cache_flush_bit tells the querier that this record replaces anything it
 // cached earlier for the name, rather than adding to it. A responder is the
 // authority on its own name, so every answer it sends is a replacement.
@@ -109,6 +114,13 @@ pub fn (mut r Responder) register(name string, addresses []netaddr.IpAddr) ! {
 	}
 	key := name.trim_right('.').to_lower()
 	r.mu.lock()
+	if r.closed {
+		r.mu.unlock()
+		return MdnsError{
+			reason: .closed
+			detail: 'the responder is closed'
+		}
+	}
 	mut existing := r.names[key] or { []netaddr.IpAddr{} }
 	for address in addresses {
 		mut known := false
@@ -126,6 +138,41 @@ pub fn (mut r Responder) register(name string, addresses []netaddr.IpAddr) ! {
 	}
 	r.names[key] = existing
 	r.mu.unlock()
+}
+
+// unregister removes a name and announces that it is going away.
+//
+// The goodbye is the same zero time to live record close sends (RFC 6762
+// section 10.1), so a peer that cached the name drops it now instead of
+// keeping an address that is no longer ours. This is how a caller withdraws
+// its names from a responder it does not own: closing the shared responder
+// would take every other caller's names with it.
+pub fn (mut r Responder) unregister(name string) {
+	key := name.trim_right('.').to_lower()
+	r.mu.lock()
+	if r.closed {
+		r.mu.unlock()
+		return
+	}
+	addresses := r.names[key] or {
+		r.mu.unlock()
+		return
+	}
+	r.names.delete(key)
+	// The same rule as close: a responder on an ephemeral port is a test
+	// fixture, with nobody on the group to say goodbye to.
+	mut packet := ?[]u8(none)
+	if r.port == multicast_dns_port {
+		packet = goodbye_packet(key, addresses)
+	}
+	r.mu.unlock()
+
+	if goodbye := packet {
+		if group := multicast_address() {
+			mut conn := r.conn
+			conn.write_to(group, goodbye) or {}
+		}
+	}
 }
 
 // start answers queries in the background until close.
@@ -194,12 +241,18 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	_ := reader.u16('authority count') or { return []u8{}, false }
 	_ := reader.u16('additional count') or { return []u8{}, false }
 
+	mut echoed := []EchoedQuestion{}
 	mut asked := []Question{}
 	mut unicast := false
 	for _ in 0 .. questions {
 		name := read_name(mut reader) or { return []u8{}, false }
 		qtype := reader.u16('question type') or { return []u8{}, false }
 		qclass := reader.u16('question class') or { return []u8{}, false }
+		echoed << EchoedQuestion{
+			name:   name
+			qtype:  qtype
+			qclass: qclass
+		}
 		if qclass & ~unicast_response_bit != class_in {
 			continue
 		}
@@ -241,23 +294,41 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	}
 	// A querier that is not on the multicast port cannot hear the group, so
 	// its answer has to go straight back to it (RFC 6762 section 6.7).
-	unicast = unicast || (peer.port() or { 0 }) != multicast_dns_port
+	legacy := (peer.port() or { 0 }) != multicast_dns_port
+	unicast = unicast || legacy
+
+	// A legacy reply is a conventional DNS reply: it repeats the query's id
+	// and question, and drops the multicast-only fields (RFC 6762 section
+	// 6.7). The question is encoded before the header for the same reason the
+	// records are: the count must be what was actually written.
+	mut question_body := codec.Writer.new()
+	mut question_count := 0
+	if legacy {
+		for question in echoed {
+			encoded := encode_name(question.name) or { continue }
+			question_body.bytes(encoded)
+			question_body.u16(question.qtype)
+			question_body.u16(question.qclass)
+			question_count++
+		}
+	}
 
 	// The records are encoded before the header so the count is what was
 	// actually written, and the response stops at the size a datagram can hold
 	// rather than trusting the number of registered addresses.
 	mut body := codec.Writer.new()
 	mut count := 0
+	ttl := if legacy && r.ttl > legacy_ttl { legacy_ttl } else { r.ttl }
 	for question in asked {
 		encoded := encode_name(question.name) or { continue }
 		record_size := encoded.len + 10 + question.address.octets.len
-		if 12 + body.buf.len + record_size > max_response {
+		if 12 + question_body.buf.len + body.buf.len + record_size > max_response {
 			break
 		}
 		body.bytes(encoded)
 		body.u16(record_type_for(question.address.family))
-		body.u16(class_in | cache_flush_bit)
-		body.u32(r.ttl)
+		body.u16(if legacy { class_in } else { class_in | cache_flush_bit })
+		body.u32(ttl)
 		body.u16(u16(question.address.octets.len))
 		body.bytes(question.address.octets)
 		count++
@@ -272,12 +343,21 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	mut w := codec.Writer.new()
 	w.u16(if unicast { id } else { u16(0) })
 	w.u16(0x8400) // a response, authoritative
-	w.u16(0) // no questions echoed
+	w.u16(u16(question_count))
 	w.u16(u16(count))
 	w.u16(0)
 	w.u16(0)
+	w.bytes(question_body.buf)
 	w.bytes(body.buf)
 	return w.buf, unicast
+}
+
+// EchoedQuestion is one question as it arrived, kept so a legacy reply can
+// repeat it.
+struct EchoedQuestion {
+	name   string
+	qtype  u16
+	qclass u16
 }
 
 // Question is one record to put in a response.
@@ -336,26 +416,39 @@ pub fn (mut r Responder) close() {
 fn (r &Responder) goodbye_packets() [][]u8 {
 	mut packets := [][]u8{}
 	for name, addresses in r.names {
-		if addresses.len == 0 {
-			continue
+		if packet := goodbye_packet(name, addresses) {
+			packets << packet
 		}
-		mut w := codec.Writer.new()
-		w.u16(0)
-		w.u16(0x8400)
-		w.u16(0)
-		w.u16(u16(addresses.len))
-		w.u16(0)
-		w.u16(0)
-		for address in addresses {
-			encoded := encode_name(name) or { continue }
-			w.bytes(encoded)
-			w.u16(record_type_for(address.family))
-			w.u16(class_in | cache_flush_bit)
-			w.u32(0)
-			w.u16(u16(address.octets.len))
-			w.bytes(address.octets)
-		}
-		packets << w.buf
 	}
 	return packets
+}
+
+// goodbye_packet builds the zero time to live announcement for one name, or
+// none when nothing can be encoded. The records are written before the header
+// so the count is what was actually written.
+fn goodbye_packet(name string, addresses []netaddr.IpAddr) ?[]u8 {
+	mut body := codec.Writer.new()
+	mut count := 0
+	for address in addresses {
+		encoded := encode_name(name) or { continue }
+		body.bytes(encoded)
+		body.u16(record_type_for(address.family))
+		body.u16(class_in | cache_flush_bit)
+		body.u32(0)
+		body.u16(u16(address.octets.len))
+		body.bytes(address.octets)
+		count++
+	}
+	if count == 0 {
+		return none
+	}
+	mut w := codec.Writer.new()
+	w.u16(0)
+	w.u16(0x8400)
+	w.u16(0)
+	w.u16(u16(count))
+	w.u16(0)
+	w.u16(0)
+	w.bytes(body.buf)
+	return w.buf
 }

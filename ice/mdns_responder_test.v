@@ -83,3 +83,60 @@ fn test_host_candidates_carry_addresses_by_default() ! {
 		assert candidate.hostname == ''
 	}
 }
+
+// ask_responder sends query to the responder and returns the reply, or an
+// empty slice when nothing answers within timeout.
+fn ask_responder(responder &mdns.Responder, query []u8, timeout time.Duration) []u8 {
+	mut conn := net.listen_udp('127.0.0.1:0') or { return []u8{} }
+	defer {
+		conn.close() or {}
+	}
+	destination := transport.socket_addr_to_net(netaddr.SocketAddr.parse('127.0.0.1:${responder.port}') or {
+		return []u8{}
+	}) or {
+		return []u8{}
+	}
+	conn.write_to(destination, query) or { return []u8{} }
+	conn.set_read_timeout(timeout)
+	mut buf := []u8{len: 4096}
+	n, _ := conn.read(mut buf) or { return []u8{} }
+	return buf[..n]
+}
+
+fn test_closing_an_agent_withdraws_its_names_from_a_shared_responder() ! {
+	mut responder := mdns.Responder.new(port: 0)!
+	responder.start()
+	defer {
+		responder.close()
+	}
+
+	mut agent := Agent.new(
+		mdns_host_candidates: true
+		mdns_responder:       responder
+	)!
+	agent.gather()!
+
+	mut named := []Candidate{}
+	for candidate in agent.local_candidates() {
+		if candidate.hostname != '' {
+			named << candidate
+		}
+	}
+	assert named.len > 0
+	// Positive control: while the agent is open, its names are answered.
+	for candidate in named {
+		query := query_for(candidate.hostname, candidate.address.ip.family)
+		assert ask_responder(responder, query, 2 * time.second).len > 0
+	}
+
+	agent.close()
+
+	// The shared responder stays open, but answers for this agent's names must
+	// stop: they point at an address this connection no longer has.
+	for candidate in named {
+		query := query_for(candidate.hostname, candidate.address.ip.family)
+		assert ask_responder(responder, query, 500 * time.millisecond).len == 0
+	}
+	responder.register('still-here.local', [netaddr.IpAddr.v4(127, 0, 0, 1)])!
+	assert ask_responder(responder, query_for('still-here.local', .ipv4), 2 * time.second).len > 0
+}

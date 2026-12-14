@@ -65,6 +65,8 @@ pub enum MdnsErrorReason {
 	bad_name
 	// transport: a socket operation failed.
 	transport
+	// closed: the responder was closed and no longer accepts names.
+	closed
 	// timed_out: nothing answered.
 	timed_out
 	// bad_response: something answered with a message that does not decode.
