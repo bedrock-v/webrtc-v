@@ -93,6 +93,26 @@ fn test_register_rejects_an_invalid_address() ! {
 	assert rejected
 }
 
+fn test_malformed_queries_are_ignored() ! {
+	mut responder := Responder.new(port: 0)!
+	defer {
+		responder.close()
+	}
+	responder.register('test-name.local', [netaddr.IpAddr.v4(127, 0, 0, 1)])!
+
+	// Every truncation of a valid query, plus a few byte patterns that are not
+	// a query at all: parsing network input must fail closed, never panic.
+	valid := encode_query('test-name.local')!
+	for length in 0 .. valid.len {
+		answer, _ := responder.answer(valid[..length])
+		assert answer.len == 0
+	}
+	for garbage in [[u8(0xff), 0xff, 0xff], []u8{len: 12}, []u8{len: 1, init: 0x80}] {
+		answer, _ := responder.answer(garbage)
+		assert answer.len == 0
+	}
+}
+
 fn test_goodbye_records_have_a_zero_ttl() ! {
 	mut responder := Responder.new(port: 0)!
 	defer {
