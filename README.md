@@ -80,10 +80,26 @@ fragments of messages on different streams take turns, so a 256 KiB message on
 one data channel doesn't hold up a small one on another. Partially reliable
 streams then use I-FORWARD-TSN. A peer without interleaving gets classic DATA
 chunks, where a fragmented message goes out back to back and every other message
-waits behind it; RFC 8831 section 6.6 recommends keeping messages to 16 KiB
-against such a peer. Either way this end accepts up to `max_message_size`, 256
-KiB by default, and a peer's `a=max-message-size` states what that peer will
-take. `message_interleaving` in the association config turns the offer off.
+waits behind it. RFC 8831 section 6.6 recommends keeping messages to 16 KiB
+against such a peer. The association option `message_interleaving` disables
+the offer when set to `false`.
+
+**Message limits.** `Configuration.max_message_size` sets the advertised receive
+limit for one SCTP message. It defaults to 256 KiB and must be positive and fit
+in the 1 MiB receive window. The window covers all streams, including incomplete
+messages. Reassembly also accepts at most 4,096 fragments per message.
+
+Once SCTP is configured, `pc.peer_max_message_size()` reports the peer's receive
+limit in bytes. [RFC 8841 §6](https://www.rfc-editor.org/rfc/rfc8841.html#section-6)
+specifies 65,536 when the attribute is missing. Zero leaves the size up to local
+resources. For application framing, use `pc.statistics().max_message_size` and
+subtract any frame header. This send limit accounts for the peer, the transport
+payload per fragment and the local queue budget. It is zero before SCTP setup.
+
+Pace writes with `channel.buffered_amount()`. Across streams, SCTP allows up to
+8 MiB of pending payload and 16,384 pending or in-flight chunks. A send that
+would exceed either budget fails with `queue_full` before any part is queued.
+Retry after the queue drains. A `too_large` error requires a smaller message.
 
 **Platforms.** Linux, macOS, the BSDs and Windows are supported. Local addresses
 are gathered from every active network interface on each platform.

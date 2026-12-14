@@ -65,6 +65,11 @@ pub const default_streams = u16(1024)
 // outstanding, so it is the knob that stops a fast sender from overrunning us.
 pub const default_receive_window = u32(1024 * 1024)
 
+// The byte budget also bounds a single send. Limit fragments separately so
+// tiny writes or an unusually small transport MTU cannot exhaust memory on metadata.
+const max_pending_bytes = 8 * 1024 * 1024
+const max_send_chunks = 16384
+
 // default_rto_initial is the starting retransmission timeout
 // (RFC 4960 section 15).
 pub const default_rto_initial = 3 * time.second
@@ -119,25 +124,16 @@ pub:
 	// releases everything waiting behind it, so retention can exceed this by one
 	// chunk while a gap is being closed.
 	receive_window u32 = default_receive_window
-	// max_message_size bounds one reassembled message: the largest this end will
-	// accept and the figure to advertise to the peer.
+	// max_message_size bounds one reassembled message.
 	max_message_size int = default_max_message_size
-	// peer_max_message_size bounds one message sent because it is the figure
-	// the peer advertised for its own reassembly. Zero means the peer will take
-	// any size which is how RFC 8841 section 6 spells no limit and is carried
-	// here unchanged rather than encoded as some large number.
-	//
-	// It is separate from max_message_size because the two are separate
-	// promises. Collapsing them to the smaller of the pair lets a peer that
-	// accepts less than we do also shrink what we accept, below the figure we
-	// ourselves advertised and the association then aborts on a message we
-	// said we would take.
-	peer_max_message_size int           = default_max_message_size
-	rto_initial      time.Duration = default_rto_initial
-	rto_min          time.Duration = default_rto_min
-	rto_max          time.Duration = default_rto_max
-	max_retransmits  int           = default_max_retransmits
-	sack_delay       time.Duration = default_sack_delay
+	// Omission keeps standalone SCTP's symmetric limit. SDP callers supply
+	// the peer's value, including zero for no protocol limit.
+	peer_max_message_size ?u32
+	rto_initial           time.Duration = default_rto_initial
+	rto_min               time.Duration = default_rto_min
+	rto_max               time.Duration = default_rto_max
+	max_retransmits       int           = default_max_retransmits
+	sack_delay            time.Duration = default_sack_delay
 	// partial_reliability advertises FORWARD_TSN support, which is what lets a
 	// stream give up on a message. Turning it off makes every stream reliable
 	// whatever policy is set on it, and is here mostly so the behaviour against
@@ -171,6 +167,7 @@ pub enum AssociationErrorReason {
 	transport
 	// protocol: the peer sent something the association cannot proceed from.
 	protocol
+	queue_full
 }
 
 pub fn (e AssociationError) msg() string {
@@ -341,16 +338,10 @@ pub fn Association.new(transport Transport, config Config) !&Association {
 			detail: 'an association needs at least one stream'
 		}
 	}
-	if config.max_message_size <= 0 {
+	if config.max_message_size <= 0 || u64(config.max_message_size) > u64(max_i32) {
 		return AssociationError{
 			reason: .wrong_state
-			detail: 'max_message_size must be positive'
-		}
-	}
-	if config.peer_max_message_size < 0 {
-		return AssociationError{
-			reason: .wrong_state
-			detail: 'peer_max_message_size cannot be negative'
+			detail: 'max_message_size must be between 1 and 2147483647 bytes'
 		}
 	}
 
@@ -410,15 +401,29 @@ pub fn (a &Association) max_message_size() int {
 	return a.config.max_message_size
 }
 
-// peer_max_message_size is the largest message the peer said it will accept or
-// zero if it will accept any size.
-//
-// A caller that does its own segmentation on top of a data channel needs this
-// rather than its own limit because the message has to survive reassembly at
-// the far end.
-@[inline]
-pub fn (a &Association) peer_max_message_size() int {
-	return a.config.peer_max_message_size
+// peer_max_message_size preserves zero for peers without a protocol limit.
+pub fn (a &Association) peer_max_message_size() u32 {
+	return a.config.peer_max_message_size or { u32(a.config.max_message_size) }
+}
+
+// max_send_size excludes transient queue pressure.
+pub fn (mut a Association) max_send_size() int {
+	a.mu.lock()
+	defer {
+		a.mu.unlock()
+	}
+	return a.send_limit(a.payload_limit())
+}
+
+fn (a &Association) send_limit(payload int) int {
+	// Bound the multiplication before converting a peer value to int.
+	local := if payload > max_pending_bytes / max_reassembly_fragments {
+		max_pending_bytes
+	} else {
+		payload * max_reassembly_fragments
+	}
+	peer := a.peer_max_message_size()
+	return if peer != 0 && peer < u32(local) { int(peer) } else { local }
 }
 
 // is_closed reports whether the association has been shut down.

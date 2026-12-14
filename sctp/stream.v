@@ -21,8 +21,8 @@ pub:
 
 // max_message_size bounds one reassembled message. The peer chooses how many
 // fragments to send, so without a ceiling it could make us buffer without
-// limit. RFC 8831 puts the WebRTC default at 64 KiB and browsers negotiate
-// 256 KiB.
+// limit. This local default is independent of RFC 8841's fallback for a peer
+// that omitted max-message-size.
 pub const default_max_message_size = 262144
 
 // max_reassembly_fragments bounds how many fragments one message may take.
@@ -118,7 +118,7 @@ fn (mut s InboundStream) accept(data Data, max_message_size int) ![]Message {
 			detail: 'message on stream ${data.stream_identifier} exceeds ${max_reassembly_fragments} fragments'
 		}
 	}
-	if partial.total_bytes + data.user_data.len > max_message_size {
+	if data.user_data.len > max_message_size - partial.total_bytes {
 		return DecodeError{
 			reason: .bad_value
 			detail: 'message on stream ${data.stream_identifier} exceeds the ${max_message_size}-byte limit'

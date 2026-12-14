@@ -17,6 +17,27 @@ breaking changes are listed under **Changed** with a migration note.
   without them still gets DATA and FORWARD TSN. `message_interleaving` in the
   association config turns the offer off.
 
+### Fixed
+
+- Data channels now enforce the peer's receive limit on sends and the local
+  advertised limit on reassembly. Missing `max-message-size` defaults to 65,536
+  bytes. Zero removes the peer limit. Invalid or out of range unsigned 32-bit
+  values fail signaling.
+- Abandoning a fragmented ordered I-DATA message after losing its first fragment
+  no longer aborts reassembly of the remaining stream.
+
+### Changed
+
+- `Configuration.max_message_size` must fit in the 1 MiB receive window and be
+  positive. Use `PeerConnection.peer_max_message_size()` for the peer's value
+  and `statistics().max_message_size` for the effective send limit, which is
+  zero before SCTP setup.
+- Standalone SCTP keeps symmetric limits unless `Config.peer_max_message_size`
+  is set. `Association.max_message_size()` reports receive capacity and
+  `max_send_size()` accounts for the peer and the 4,096-fragment limit.
+  Pace sends with `buffered_amount()` and retry on `queue_full` when the
+  association reaches 8 MiB pending or 16,384 pending and in-flight chunks.
+
 ## [0.1.5] - 2026-10-29
 
 Every agent can share one UDP port and a sender can see how much it has queued

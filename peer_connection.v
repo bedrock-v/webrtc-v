@@ -75,6 +75,12 @@ mut:
 // PeerConnection.new creates a connection. Nothing is opened until an offer or
 // an answer is applied.
 pub fn PeerConnection.new(config Configuration) !&PeerConnection {
+	if config.max_message_size <= 0 || u64(config.max_message_size) > sctp.default_receive_window {
+		return PeerError{
+			reason: .unsupported
+			detail: 'max_message_size must fit in the ${sctp.default_receive_window}-byte SCTP receive window'
+		}
+	}
 	for server in config.ice_servers {
 		for url in server.urls {
 			if url.starts_with('turns:') {
@@ -106,11 +112,17 @@ pub fn PeerConnection.new(config Configuration) !&PeerConnection {
 	}
 }
 
-// peer_max_message_size is the largest data channel message the peer said it
-// will accept once the association has been established.
-pub fn (pc &PeerConnection) peer_max_message_size() ?int {
-	association := pc.association or { return none }
-	return association.peer_max_message_size()
+// peer_max_message_size returns the peer's receive limit once SCTP is configured.
+// Zero means no advertised ceiling. Statistics.max_message_size includes our send cap.
+pub fn (mut pc PeerConnection) peer_max_message_size() ?u32 {
+	pc.mu.lock()
+	defer {
+		pc.mu.unlock()
+	}
+	if pc.association == unsafe { nil } {
+		return none
+	}
+	return pc.association.peer_max_message_size()
 }
 
 // local_fingerprint is the certificate fingerprint this connection publishes.

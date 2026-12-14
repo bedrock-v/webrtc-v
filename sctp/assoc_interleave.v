@@ -148,6 +148,16 @@ fn (mut a Association) queue_i_forward_tsn() {
 	}
 }
 
+fn (forward ForwardTsn) skips(data Data) bool {
+	for stream in forward.streams {
+		if stream.identifier == data.stream_identifier && stream.unordered == data.unordered
+			&& stream.message_identifier == data.message_identifier {
+			return true
+		}
+	}
+	return false
+}
+
 fn partial_key(unordered bool, mid u32) u64 {
 	return (u64(unordered) << 32) | u64(mid)
 }
@@ -193,7 +203,7 @@ fn (mut s InboundStream) accept_interleaved(data Data, max_message_size int) ![]
 			detail: 'fragment ${data.fragment_sequence_number} of message ${data.message_identifier} on stream ${data.stream_identifier} arrived out of order'
 		}
 	}
-	if partial.total_bytes + data.user_data.len > max_message_size {
+	if data.user_data.len > max_message_size - partial.total_bytes {
 		return DecodeError{
 			reason: .bad_value
 			detail: 'message on stream ${data.stream_identifier} exceeds the ${max_message_size}-byte limit'
