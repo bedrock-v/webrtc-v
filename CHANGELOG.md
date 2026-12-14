@@ -16,8 +16,13 @@ breaking changes are listed under **Changed** with a migration note.
   A query is answered unicast when the querier sets the unicast-response bit
   (or asks from a non-5353 port) and multicast otherwise, and closing the
   responder announces every name with a zero TTL as RFC 6762 section 10.1
-  requires. It is not wired into ICE gathering yet: candidates still carry
-  addresses.
+  requires.
+- **`ice`**, **`webrtc`**: `mdns_host_candidates` (or
+  `Configuration.ice_mdns_candidates`) signals host candidates by a random
+  `.local` name registered with the responder instead of by their addresses
+  (RFC 8828), so the addresses reach nothing that could not reach them anyway.
+  Gathering fails rather than falling back to addresses when the responder
+  cannot bind. `mdns_responder` lets agents share one responder.
 - **`sctp`**: message interleaving (RFC 8260). I-DATA and I-FORWARD-TSN are
   offered in the supported extensions of INIT and INIT ACK and used when the
   peer offers them too, with fragments of different streams sent in turn. A peer

@@ -71,8 +71,10 @@ there is no track abstraction, no sender or receiver, and no congestion control.
 
 Candidates naming a `.local` host are resolved through multicast DNS, so a
 browser's privacy-preserving candidates still produce a local-network path.
-Registering such a name for this end's own candidates is not implemented, so
-this end's offers carry addresses.
+Registering such a name for this end's own candidates is
+`mdns_host_candidates` (or `Configuration.ice_mdns_candidates`), off by default:
+the names are answered only on the local segment, and gathering fails rather
+than falling back to addresses if the responder cannot bind.
 
 **Large messages.** `sctp` offers message interleaving (RFC 8260) in its INIT and
 INIT ACK. When the peer supports it too, user data goes out in I-DATA chunks and

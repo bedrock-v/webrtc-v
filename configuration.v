@@ -53,6 +53,12 @@ pub:
 	// RTCIceTransportPolicy. `relay_only` needs TURN and is refused until it
 	// exists, rather than quietly falling back to disclosing host addresses.
 	ice_gather_policy ice.GatherPolicy = .all
+	// ice_mdns_candidates signals host candidates by a ".local" name rather
+	// than their addresses (RFC 8828). The name is answered only on the local
+	// segment, so the address reaches nothing that could not reach it anyway.
+	// Connecting fails if the responder cannot bind rather than falling back to
+	// disclosing the addresses.
+	ice_mdns_candidates bool
 	// ice_port_pool hands out the local ports host candidates bind. Unset lets
 	// the kernel pick, which is fine for a client; a server behind a firewall
 	// wants a range somebody can actually write a rule for. Every connection
