@@ -581,3 +581,46 @@ fn test_a_negotiated_channel_reports_from_the_live_channel() {
 	message := theirs.recv(5 * time.second)!
 	assert message.text() == 'agreed without a handshake'
 }
+
+fn description_with_max_message_size(value string) string {
+	return 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n' +
+		'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n' +
+		'a=ice-ufrag:abcd\r\na=ice-pwd:0123456789012345678901\r\na=mid:0\r\n' +
+		'a=fingerprint:sha-256 75:74:5A:A6:A4:E5:52:F4:A7:67:4C:01:C7:EE:91:3F:21:3D:A2:E3:53:7B:6F:30:86:F2:30:AA:65:FB:04:24\r\n' +
+		'a=setup:active\r\na=sctp-port:5000\r\n' + value
+}
+
+fn test_a_peer_may_advertise_a_smaller_message_size() {
+	remote := parse_remote_description(description_with_max_message_size('a=max-message-size:65536\r\n'))!
+	assert remote.max_message_size == 65536
+}
+
+// RFC 8841 section 6: zero means the peer will handle a message of any size.
+fn test_a_max_message_size_of_zero_means_any_size() {
+	remote := parse_remote_description(description_with_max_message_size('a=max-message-size:0\r\n'))!
+	assert remote.max_message_size == 0
+}
+
+fn test_missing_max_message_size_takes_the_rfc_default() {
+	remote := parse_remote_description(description_with_max_message_size(''))!
+	assert remote.max_message_size == 65536
+}
+
+fn test_unsigned_message_size_survives_negotiation() {
+	for size in [u32(2147483647), 2147483648, 4294967295] {
+		remote := parse_remote_description(description_with_max_message_size('a=max-message-size:${size}\r\n'))!
+		assert remote.max_message_size == size
+	}
+}
+
+fn test_a_media_section_does_not_overwrite_the_message_size() {
+	text := 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n' +
+		'a=fingerprint:sha-256 75:74:5A:A6:A4:E5:52:F4:A7:67:4C:01:C7:EE:91:3F:21:3D:A2:E3:53:7B:6F:30:86:F2:30:AA:65:FB:04:24\r\n' +
+		'a=ice-ufrag:abcd\r\na=ice-pwd:0123456789012345678901\r\n' +
+		'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n' +
+		'a=mid:0\r\na=setup:active\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n' +
+		'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\n' +
+		'a=rtpmap:111 opus/48000/2\r\na=sendrecv\r\na=max-message-size:1\r\n'
+	remote := parse_remote_description(text)!
+	assert remote.max_message_size == 262144
+}

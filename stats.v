@@ -29,8 +29,7 @@ pub:
 	srtp_profile ?srtp.Profile
 	// sctp_state is none unless a data section was negotiated.
 	sctp_state ?sctp.State
-	// max_message_size is the largest data channel message this end will send,
-	// which is the smaller of the two ends' limits.
+	// max_message_size is the send limit or zero before SCTP is configured.
 	max_message_size int
 	// data_channels counts the channels currently open in either direction.
 	data_channels int
@@ -73,10 +72,10 @@ pub fn (mut pc PeerConnection) statistics() Statistics {
 	}
 
 	mut sctp_state := ?sctp.State(none)
-	mut max_message_size := pc.config.max_message_size
+	mut max_message_size := 0
 	if association != unsafe { nil } {
 		sctp_state = association.state()
-		max_message_size = association.max_message_size()
+		max_message_size = association.max_send_size()
 	}
 
 	return Statistics{

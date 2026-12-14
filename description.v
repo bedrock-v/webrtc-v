@@ -199,7 +199,7 @@ mut:
 	// which is how a non-trickling peer sends them.
 	candidates []string
 	// max_message_size is what the peer will accept on a data channel.
-	max_message_size ?int
+	max_message_size u32 = 65536 // RFC 8841 §6 default when omitted.
 	parsed           sdp.SessionDescription
 }
 
@@ -284,8 +284,13 @@ fn parse_remote_description(text string) !RemoteDescription {
 		for line in media.candidates() {
 			remote.candidates << line
 		}
-		if size := media.max_message_size() {
-			remote.max_message_size = int(size)
+		if kind == .application && media.has_attribute('max-message-size') {
+			remote.max_message_size = media.max_message_size() or {
+				return PeerError{
+					reason: .bad_description
+					detail: 'invalid max-message-size'
+				}
+			}
 		}
 		if remote.ice_ufrag == '' {
 			if ufrag := parsed.ice_ufrag(media) {

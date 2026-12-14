@@ -955,6 +955,9 @@ fn test_a_fragmented_message_is_abandoned_whole() {
 
 	message := pair.server.recv(10 * time.second)!
 	assert message.data == 'after'.bytes(), 'a partial reassembly leaked through'
+	assert pair.server.state() == .established
+	pair.client.send(0, ppid_string, 'next'.bytes(), true)!
+	assert pair.server.recv(5 * time.second)!.data == 'next'.bytes()
 }
 
 fn test_the_stream_policy_can_be_read_back() {
@@ -1233,4 +1236,144 @@ fn test_buffered_amount_counts_what_is_still_queued() {
 		time.sleep(10 * time.millisecond)
 	}
 	assert pair.client.buffered_amount(0) == 0, 'bytes that were delivered are still counted'
+}
+
+fn test_a_peers_smaller_limit_does_not_shrink_what_we_accept() {
+	for interleaving in [false, true] {
+		mut client_pipe, mut server_pipe := new_pipe_pair()
+		mut pair := connect_over_with(mut client_pipe, mut server_pipe, Config{
+			max_message_size:      65536
+			peer_max_message_size: 1024
+		}, Config{
+			message_interleaving:  interleaving
+			max_message_size:      1024
+			peer_max_message_size: 65536
+		})!
+		defer {
+			pair.client.close()
+			pair.server.close()
+		}
+		assert pair.client.interleaving == interleaving
+		assert pair.server.interleaving == interleaving
+		assert pair.client.max_message_size() == 65536
+		pair.server.set_stream_reliability(0, max_retransmits: 2)
+		body := []u8{len: 65536, init: u8(index & 0xff)}
+		pair.server.send(0, ppid_binary, body, true)!
+		assert pair.client.recv(5 * time.second)!.data == body
+		pair.client.send(0, ppid_binary, body[..1024], true)!
+		assert pair.server.recv(5 * time.second)!.data == body[..1024]
+		pair.server.send(0, ppid_binary, []u8{len: 65537}, true) or {
+			assert err is AssociationError && err.reason == .too_large
+			continue
+		}
+		assert false, 'sent above the peer limit'
+	}
+}
+
+// A message the peer cannot reassemble is refused here rather than sent and
+// abandoned there and the error names the limit that refused it.
+fn test_sending_is_bounded_by_what_the_peer_accepts() {
+	mut pair := connect_pair(Config{
+		max_message_size:      64 * 1024
+		peer_max_message_size: 1024
+	})!
+	defer {
+		pair.client.close()
+		pair.server.close()
+	}
+	pair.client.send(0, ppid_binary, []u8{len: 2048}, true) or {
+		assert err is AssociationError
+		if err is AssociationError {
+			assert err.reason == .too_large
+		}
+		assert err.msg().contains('1024-byte send limit')
+		return
+	}
+	assert false, 'a message the peer cannot reassemble must be refused here'
+}
+
+fn test_reassembly_is_bounded_by_our_own_limit() {
+	mut stream := InboundStream{
+		identifier: 1
+	}
+	// 4 KiB in two fragments, against a 64 KiB limit of our own.
+	assert stream.accept(make_data(1, 0, 'a'.repeat(2048), true, false, false), 64 * 1024)!.len == 0
+	messages := stream.accept(make_data(2, 0, 'b'.repeat(2048), false, true, false), 64 * 1024)!
+	assert messages.len == 1
+	assert messages[0].data.len == 4096
+}
+
+// RFC 8841 section 6: a peer advertising zero will reassemble a message of any
+// size. Refusing to send on that basis would be reading it as a limit of
+// nothing which is the opposite of what it says.
+fn test_a_peer_that_accepts_any_size_is_not_a_peer_that_accepts_nothing() {
+	mut pair := connect_pair(Config{
+		max_message_size:      64 * 1024
+		peer_max_message_size: 0
+	})!
+	defer {
+		pair.client.close()
+		pair.server.close()
+	}
+	body := []u8{len: 32 * 1024, init: u8(index & 0xff)}
+	pair.client.send(0, ppid_binary, body, true)!
+	message := pair.server.recv(5 * time.second)!
+	assert message.data == body
+}
+
+fn test_receive_limit_rejects_oversized_fragments_in_both_formats() {
+	for interleaved in [false, true] {
+		mut a := Association.new(&IdleLink{}, max_message_size: 6, peer_max_message_size: 0)!
+		a.state = .established
+		a.interleaving = interleaved
+		a.deliver(Data{
+			interleaved: interleaved
+			beginning:   true
+			user_data:   'abcd'.bytes()
+		})!
+		a.deliver(Data{
+			interleaved:              interleaved
+			fragment_sequence_number: 1
+			end:                      true
+			user_data:                'efg'.bytes()
+		}) or {
+			assert a.state() == .aborted
+			assert err.msg().contains('6-byte limit')
+			continue
+		}
+		assert false, 'accepted seven bytes'
+	}
+}
+
+fn test_send_queue_is_bounded_across_streams_before_fragmentation() {
+	for interleaved in [false, true] {
+		mut a := Association.new(&IdleLink{}, peer_max_message_size: 0)!
+		a.state = .established
+		a.interleaving = interleaved
+		a.congestion_window = 0
+		body := []u8{len: max_pending_bytes / 2}
+		a.send(0, ppid_binary, body, true)!
+		a.send(0, ppid_binary, body, true)!
+		assert a.buffered_amount(0) == max_pending_bytes
+		a.send(1, ppid_binary, []u8{}, true) or {
+			assert err is AssociationError && err.reason == .queue_full
+			assert a.buffered_amount(1) == 0
+			assert u16(1) !in a.outbound
+			continue
+		}
+		assert false, 'queued another message beyond the budget'
+	}
+}
+
+fn test_large_peer_limit_doesnt_disable_the_local_send_limit() {
+	mut a := Association.new(&IdleLink{}, peer_max_message_size: max_u32)!
+	a.state = .established
+	assert a.peer_max_message_size() == max_u32
+	assert a.max_send_size() == a.payload_limit() * max_reassembly_fragments
+	a.send(0, ppid_binary, []u8{len: a.max_send_size() + 1}, true) or {
+		assert err is AssociationError && err.reason == .too_large
+		assert a.buffered_amount(0) == 0
+		return
+	}
+	assert false, 'oversized send accepted'
 }

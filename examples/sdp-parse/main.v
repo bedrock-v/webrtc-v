@@ -90,8 +90,15 @@ fn main() {
 			println('  ssrc ${ssrc.ssrc}: ${ssrc.attribute}=${ssrc.value}')
 		}
 		if port := media.sctp_port() {
-			size := media.max_message_size() or { 0 }
-			println('  sctp port ${port}, messages up to ${size} bytes')
+			size := media.max_message_size() or {
+				if media.has_attribute('max-message-size') {
+					eprintln('invalid max-message-size')
+					return
+				}
+				u32(65536)
+			}
+			limit := if size == 0 { 'no advertised limit' } else { 'up to ${size} bytes' }
+			println('  sctp port ${port}, messages ${limit}')
 		}
 		println('')
 	}

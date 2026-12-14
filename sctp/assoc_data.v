@@ -41,20 +41,39 @@ pub fn (mut a Association) send(stream_identifier u16, payload_protocol_identifi
 			detail: 'stream ${stream_identifier} is outside the ${a.config.streams} negotiated'
 		}
 	}
-	if data.len > a.config.max_message_size {
+	limit := a.payload_limit()
+	maximum := a.send_limit(limit)
+	if data.len > maximum {
 		return AssociationError{
 			reason: .too_large
-			detail: '${data.len} bytes exceeds the ${a.config.max_message_size}-byte maximum'
+			detail: '${data.len} bytes exceeds the ${maximum}-byte send limit'
+		}
+	}
+
+	// Reserve room for the whole message before allocating fragments or
+	// consuming a sequence number. Empty messages cost one padding byte.
+	size := if data.len == 0 { 1 } else { data.len }
+	mut bytes := u64(size)
+	for _, pending in a.pending_bytes {
+		bytes += pending
+	}
+	mut chunks := a.pending.len + a.inflight.len + 1 + (size - 1) / limit
+	for _, queue in a.stream_queues {
+		chunks += queue.len
+	}
+	if bytes > max_pending_bytes || chunks > max_send_chunks {
+		return AssociationError{
+			reason: .queue_full
+			detail: 'SCTP send queue is full'
 		}
 	}
 
 	// An empty message cannot be sent as an empty DATA chunk, which RFC 4960
 	// forbids. RFC 8831 gives it a payload of one padding byte and a distinct
 	// protocol identifier so the receiver knows to discard the byte.
-	mut body := data.clone()
+	body := if data.len == 0 { [u8(0)] } else { data }
 	mut ppid := payload_protocol_identifier
-	if body.len == 0 {
-		body = [u8(0)]
+	if data.len == 0 {
 		ppid = match payload_protocol_identifier {
 			ppid_string { ppid_string_empty }
 			ppid_binary { ppid_binary_empty }
@@ -77,7 +96,6 @@ pub fn (mut a Association) send(stream_identifier u16, payload_protocol_identifi
 		deadline = time.now().add(lifetime)
 	}
 
-	limit := a.payload_limit()
 	if a.interleaving {
 		a.queue_interleaved(stream_identifier, ppid, mid, body, ordered, limit, deadline)
 		a.fill_congestion_window()
@@ -235,9 +253,7 @@ fn (mut a Association) fill_congestion_window() {
 
 // buffered_amount is how many bytes of messages sent on a stream are still
 // queued, waiting for the congestion window or the peer's receive window to let
-// them out. Nothing caps the queue: a peer that stops reading but keeps
-// acknowledging holds its window shut and the queue grows for as long as the
-// application keeps sending. This is what a sender watches to stop.
+// them out. Senders can use this to pace writes before the queue fills.
 pub fn (mut a Association) buffered_amount(stream_identifier u16) u64 {
 	a.mu.lock()
 	defer {
@@ -339,6 +355,13 @@ fn (mut a Association) deliver(data Data) ! {
 		InboundStream{
 			identifier: data.stream_identifier
 		}
+	}
+	// Interleaving can put a later fragment beyond the forward point when another
+	// stream still has an outstanding TSN in between. If I-FORWARD-TSN skipped
+	// the message after its first fragment was lost, drop the remaining fragments.
+	if data.interleaved && !data.unordered && tsn_before(data.message_identifier, stream.next_mid) {
+		a.discharge(u32(data.user_data.len))
+		return
 	}
 	messages := stream.accept(data, a.config.max_message_size) or {
 		a.inbound[data.stream_identifier] = stream
@@ -763,8 +786,14 @@ fn (mut a Association) handle_forward_tsn(forward ForwardTsn) {
 		if data := a.out_of_order[tsn] {
 			a.out_of_order.delete(tsn)
 			a.last_received_tsn = tsn
-			a.deliver(data) or {
-				a.log.debug('could not deliver TSN ${tsn} while skipping ahead: ${err.msg()}')
+			// An I-FORWARD-TSN can cover the tail of a message whose first
+			// fragment was lost. Reassembling that tail would fail the FSN check.
+			if forward.interleaved && forward.skips(data) {
+				a.discharge(u32(data.user_data.len))
+			} else {
+				a.deliver(data) or {
+					a.log.debug('could not deliver TSN ${tsn} while skipping ahead: ${err.msg()}')
+				}
 			}
 		}
 		tsn++

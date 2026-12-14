@@ -63,6 +63,8 @@ pub:
 	// first.
 	srtp_profiles []srtp.Profile = [srtp.Profile.aead_aes_128_gcm, .aes128_cm_hmac_sha1_80]
 	// max_message_size is the largest data channel message this end will accept.
+	// Reassembly needs a complete message to fit in the SCTP receive window and a
+	// value close to the whole window can stall while other data is in flight.
 	max_message_size int = sctp.default_max_message_size
 	// ice_timeout bounds how long connectivity checks may run.
 	ice_timeout time.Duration = 30 * time.second

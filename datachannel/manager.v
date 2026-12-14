@@ -124,6 +124,7 @@ pub enum ChannelErrorReason {
 	// exhausted: no stream identifier is available.
 	exhausted
 	protocol
+	queue_full
 }
 
 pub fn (e ChannelError) msg() string {

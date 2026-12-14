@@ -61,9 +61,13 @@ pub fn (mut c Channel) send(data []u8, is_string bool) ! {
 	}
 
 	manager.association.send(c.stream_identifier, ppid, data, c.channel_type.is_ordered()) or {
-		if err is sctp.AssociationError && err.reason == .too_large {
+		if err is sctp.AssociationError && err.reason in [.too_large, .queue_full] {
 			return ChannelError{
-				reason: .too_large
+				reason: if err.reason == .too_large {
+					ChannelErrorReason.too_large
+				} else {
+					ChannelErrorReason.queue_full
+				}
 				detail: err.detail
 			}
 		}
