@@ -2,6 +2,8 @@ module ice
 
 import net
 import time
+import webrtc.internal.randutil
+import webrtc.mdns
 import webrtc.netaddr
 import webrtc.stun
 import webrtc.transport
@@ -30,7 +32,18 @@ pub fn (mut a Agent) gather() ! {
 		}
 	}
 	if a.gathering_done {
+		state := a.state
+		failure := a.gather_failure
 		a.mu.unlock()
+		// A failed gathering is not retried by returning quietly: the caller
+		// would take silence for success and wait for candidates that will
+		// never come.
+		if state == .failed {
+			return AgentError{
+				reason: .no_candidates
+				detail: if failure != '' { failure } else { 'gathering failed earlier' }
+			}
+		}
 		return
 	}
 	a.gathering_done = true
@@ -64,6 +77,19 @@ pub fn (mut a Agent) gather() ! {
 		return AgentError{
 			reason: .no_candidates
 			detail: 'no usable local interface addresses'
+		}
+	}
+
+	// The responder starts before any socket is bound: if it cannot, the
+	// privacy request has failed and gathering stops here rather than
+	// disclosing the addresses it was meant to hide.
+	if a.config.mdns_host_candidates && policy == .all {
+		a.open_mdns_responder() or {
+			a.mu.lock()
+			a.set_state(.failed)
+			a.gather_failure = err.msg()
+			a.mu.unlock()
+			return err
 		}
 	}
 
@@ -143,6 +169,10 @@ pub fn (mut a Agent) gather() ! {
 // add_host_candidate binds a socket to a local address and records the
 // resulting host candidate.
 fn (mut a Agent) add_host_candidate(address netaddr.IpAddr, announce bool) ! {
+	mut hostname := ''
+	if announce {
+		hostname = a.mdns_hostname(address)!
+	}
 	mut conn, leased := a.bind_host_socket(address)!
 	bound := transport.local_addr(conn) or {
 		a.release_port(leased)
@@ -170,7 +200,7 @@ fn (mut a Agent) add_host_candidate(address netaddr.IpAddr, announce bool) ! {
 	a.mu.unlock()
 
 	if announce {
-		a.add_local_candidate(host_candidate(base))
+		a.add_local_candidate(host_candidate(base, hostname))
 	}
 	return
 }
@@ -197,12 +227,13 @@ fn (mut a Agent) add_mux_candidates(mut mux UdpMux, announce bool) ! {
 		a.mu.unlock()
 
 		if announce {
-			a.add_local_candidate(host_candidate(base))
+			hostname := a.mdns_hostname(base.ip)!
+			a.add_local_candidate(host_candidate(base, hostname))
 		}
 	}
 }
 
-fn host_candidate(base netaddr.SocketAddr) Candidate {
+fn host_candidate(base netaddr.SocketAddr, hostname string) Candidate {
 	return Candidate{
 		foundation: compute_foundation(.host, base.ip, '', .udp)
 		component:  component_rtp
@@ -210,7 +241,68 @@ fn host_candidate(base netaddr.SocketAddr) Candidate {
 		priority:   compute_priority(.host, default_local_preference(base.ip), component_rtp)
 		address:    base
 		typ:        .host
+		hostname:   hostname
 	}
+}
+
+// open_mdns_responder starts the responder the host candidate names are
+// registered with, creating one on the multicast DNS port unless the caller
+// supplied one.
+fn (mut a Agent) open_mdns_responder() ! {
+	if mut injected := a.config.mdns_responder {
+		injected.start()
+		a.mu.lock()
+		a.mdns_responder = injected
+		a.mu.unlock()
+		return
+	}
+	mut responder := mdns.Responder.new(port: mdns.multicast_dns_port) or {
+		return AgentError{
+			reason: .no_candidates
+			detail: 'mdns_host_candidates was requested but the responder could not bind: ${err.msg()}'
+		}
+	}
+	responder.start()
+	a.mu.lock()
+	a.mdns_responder = responder
+	a.owns_mdns_responder = true
+	a.mu.unlock()
+}
+
+// mdns_hostname registers a random name for address and returns it. An empty
+// string means no responder is in use, which is the case unless
+// mdns_host_candidates was set.
+fn (mut a Agent) mdns_hostname(address netaddr.IpAddr) !string {
+	name := mdns_name()!
+	// The name is recorded under the same lock close takes, so a name cannot
+	// be registered just after close has collected the ones to withdraw.
+	a.mu.lock()
+	mut responder := a.mdns_responder or {
+		a.mu.unlock()
+		return ''
+	}
+	responder.register(name, [address]) or {
+		a.mu.unlock()
+		return AgentError{
+			reason: .no_candidates
+			detail: 'registering ${name} for ${address}: ${err.msg()}'
+		}
+	}
+	a.mdns_names << name
+	a.mu.unlock()
+	return name
+}
+
+// mdns_name returns a random RFC 8828 name: a UUID's worth of bytes from the
+// CSPRNG, because the name is the only thing standing between the address and
+// anything that sees the signalling.
+fn mdns_name() !string {
+	mut b := randutil.bytes(16)!
+	// RFC 4122 version 4 and variant bits: the draft asks for a UUID, and
+	// random bytes without them are not one.
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return '${b[0..4].hex()}-${b[4..6].hex()}-${b[6..8].hex()}-${b[8..10].hex()}-${b[10..16].hex()}.local'
 }
 
 // bind_host_socket opens the UDP socket a host candidate is gathered on, and

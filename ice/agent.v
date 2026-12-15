@@ -5,6 +5,7 @@ import sync
 import time
 import webrtc.internal.randutil
 import webrtc.logging
+import webrtc.mdns
 import webrtc.netaddr
 import webrtc.transport
 import webrtc.turn
@@ -232,6 +233,18 @@ pub:
 	// the last resort and the only one that works when both peers are behind a
 	// NAT that will not hairpin.
 	turn_servers []TurnServer
+	// mdns_host_candidates signals host candidates by a random ".local" name
+	// instead of their addresses (RFC 8828). The name is answered only on the
+	// local segment, so the address is disclosed to nothing that could not
+	// reach it anyway. Gathering fails rather than falling back to addresses
+	// when the responder cannot start: the flag is a privacy request, and
+	// quietly doing the opposite is exactly what it exists to prevent.
+	mdns_host_candidates bool
+	// mdns_responder is where the names are registered. One is created on the
+	// multicast DNS port when this is unset; supplying one lets agents share a
+	// responder, and lets a test use an ephemeral port. It is only used when
+	// mdns_host_candidates is set, and the caller keeps ownership of it.
+	mdns_responder ?&mdns.Responder
 	// check_interval is Ta from RFC 8445 section 14.2: the pacing between
 	// connectivity checks. Checks are what ICE spends bandwidth on, so this is
 	// the knob that trades connection setup latency against burst size.
@@ -379,9 +392,19 @@ mut:
 	last_activity time.Time
 
 	gathering_done bool
+	// gather_failure is why gathering failed, kept so a later gather() reports
+	// the failure instead of silently succeeding.
+	gather_failure string
 	// started marks the agent loop and the socket readers as running.
 	started bool
 	closed  bool
+	// mdns_responder answers for the host candidate names, and
+	// owns_mdns_responder says whether close should close it.
+	mdns_responder      ?&mdns.Responder
+	owns_mdns_responder bool
+	// mdns_names are the names this agent registered, so close can withdraw
+	// them from a responder it shares instead of closing it.
+	mdns_names []string
 
 	inbound chan InboundPacket = chan InboundPacket{cap: max_inbound_queue}
 	data    chan []u8          = chan []u8{cap: max_data_queue}

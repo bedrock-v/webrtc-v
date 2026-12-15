@@ -699,18 +699,19 @@ fn (mut pc PeerConnection) ensure_agent() !&ice.Agent {
 	// conflict is resolved on the wire - but starting from the right one saves
 	// the exchange.
 	agent := ice.Agent.new(
-		role:          if pc.is_offerer || pc.signaling != .have_remote_offer {
+		role:                 if pc.is_offerer || pc.signaling != .have_remote_offer {
 			ice.Role.controlling
 		} else {
 			ice.Role.controlled
 		}
-		stun_servers:  servers
-		turn_servers:  relays
-		interfaces:    pc.config.interfaces
-		gather_policy: pc.config.ice_gather_policy
-		port_pool:     pc.config.ice_port_pool
-		udp_mux:       pc.config.ice_udp_mux
-		logger:        pc.config.logger
+		stun_servers:         servers
+		turn_servers:         relays
+		interfaces:           pc.config.interfaces
+		gather_policy:        pc.config.ice_gather_policy
+		port_pool:            pc.config.ice_port_pool
+		udp_mux:              pc.config.ice_udp_mux
+		mdns_host_candidates: pc.config.ice_mdns_candidates
+		logger:               pc.config.logger
 	) or {
 		return PeerError{
 			reason: .transport

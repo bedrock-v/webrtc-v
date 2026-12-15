@@ -6,9 +6,10 @@
 // the host candidate, and with it every local-network path - which is usually
 // the fastest one there is.
 //
-// This is a resolver only. Being a responder means registering a name and
-// answering queries for it, which is what the privacy half of RFC 8828 needs;
-// it is not implemented, so this end's own candidates carry addresses.
+// This package is both halves of RFC 8828: resolve() learns a peer's address
+// from its name, and Responder answers queries for this end's own name so it
+// can signal one instead of its addresses. ICE uses the resolver; a responder
+// is wired into gathering separately.
 module mdns
 
 import net
@@ -64,6 +65,8 @@ pub enum MdnsErrorReason {
 	bad_name
 	// transport: a socket operation failed.
 	transport
+	// closed: the responder was closed and no longer accepts names.
+	closed
 	// timed_out: nothing answered.
 	timed_out
 	// bad_response: something answered with a message that does not decode.

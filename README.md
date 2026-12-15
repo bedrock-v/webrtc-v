@@ -39,7 +39,7 @@ The design goals, in the order they are traded off:
 | `stun`        | RFC 8489, RFC 5389                  | ✅ Complete, passes the RFC 5769 vectors |
 | `stunclient`  | STUN over UDP with retransmission   | ✅ Complete |
 | `turn`        | RFC 8656 client                     | ✅ Complete for UDP |
-| `mdns`        | RFC 8828 candidate resolution       | ✅ Resolver only |
+| `mdns`        | mDNS ICE candidates                 | ✅ Resolver and basic responder |
 | `sdp`         | RFC 8866 + the WebRTC attributes    | ✅ Complete |
 | `rtp`         | RFC 3550, RFC 8285                  | ✅ Complete |
 | `rtcp`        | RFC 3550, 4585, 5104, REMB, TWCC    | ✅ Complete |
@@ -71,8 +71,10 @@ there is no track abstraction, no sender or receiver, and no congestion control.
 
 Candidates naming a `.local` host are resolved through multicast DNS, so a
 browser's privacy-preserving candidates still produce a local-network path.
-Registering such a name for this end's own candidates is not implemented, so
-this end's offers carry addresses.
+Registering such a name for this end's own candidates is
+`mdns_host_candidates` (or `Configuration.ice_mdns_candidates`), off by default:
+the names are answered only on the local segment, and gathering fails rather
+than falling back to addresses if the responder cannot bind.
 
 **Large messages.** `sctp` offers message interleaving (RFC 8260) in its INIT and
 INIT ACK. When the peer supports it too, user data goes out in I-DATA chunks and

@@ -165,6 +165,25 @@ pub fn (mut a Agent) close() {
 		mux.unregister(ufrag)
 	}
 
+	a.mu.lock()
+	owns_mdns := a.owns_mdns_responder
+	mdns_responder := a.mdns_responder
+	mdns_names := a.mdns_names.clone()
+	a.mdns_names.clear()
+	a.mu.unlock()
+	if mut responder := mdns_responder {
+		if owns_mdns {
+			responder.close()
+		} else {
+			// The responder is shared, so closing it would withdraw every
+			// other agent's names too. Withdraw only this agent's, each with
+			// the goodbye that tells peers to drop it now.
+			for name in mdns_names {
+				responder.unregister(name)
+			}
+		}
+	}
+
 	// Closing the channels releases anything blocked on them. The reader
 	// threads notice through is_closed on their next timeout.
 	a.inbound.close()
