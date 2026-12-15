@@ -301,6 +301,8 @@ fn (mut pc PeerConnection) watch() {
 			else {}
 		}
 
+		// A media only connection has no SCTP reader, and nothing else reads DTLS.
+		// This read is what notices a close_notify from the peer.
 		if association == unsafe { nil } {
 			conn.read(10 * time.millisecond) or {}
 		}
