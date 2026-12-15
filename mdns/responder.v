@@ -242,6 +242,9 @@ fn multicast_address() ?net.Addr {
 // be sent unicast. A query from a legacy port, or one whose answered question
 // sets the unicast-response bit, is answered directly; everything else goes to
 // the group (RFC 6762 section 6.7).
+//
+// A query whose receiving interface cannot be determined is not answered: the
+// responder exists to keep addresses off other links, so it fails closed.
 fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	mut reader := codec.Reader.new(datagram)
 	id := reader.u16('transaction id') or { return []u8{}, false }
@@ -256,14 +259,11 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	_ := reader.u16('additional count') or { return []u8{}, false }
 
 	// Which interface the query came in on, so a reply never carries an
-	// address from another network card. The lookup is allowed to fail - an
-	// unusual stack, or a peer address the kernel cannot route - and then
-	// every registered address is answered rather than none.
-	mut receiving := ?netaddr.IpAddr(none)
-	peer_address := transport.socket_addr_from_net(peer) or { netaddr.SocketAddr{} }
-	if peer_address.is_valid() {
-		receiving = transport.local_address_for(peer_address)
-	}
+	// address from another network card. A privacy feature fails closed: when
+	// the routing table cannot name the interface, the query is dropped rather
+	// than answered with every registered address.
+	peer_address := transport.socket_addr_from_net(peer) or { return []u8{}, false }
+	receiving := transport.local_address_for(peer_address) or { return []u8{}, false }
 
 	mut echoed := []EchoedQuestion{}
 	mut asked := []Question{}
@@ -288,10 +288,8 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 			continue
 		}
 		for address in addresses {
-			if local := receiving {
-				if !same_interface(address, local) {
-					continue
-				}
+			if !same_interface(address, receiving) {
+				continue
 			}
 			if qtype != type_any && qtype != record_type_for(address.family) {
 				continue

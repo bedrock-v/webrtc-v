@@ -20,7 +20,7 @@ breaking changes are listed under **Changed** with a migration note.
   the bind, joins the group on every interface and sets the multicast TTL, so it
   hears queries without relying on a system responder having joined the group
   already, and an answer only carries addresses of the interface the query
-  arrived on.
+  arrived on, dropping a query whose interface cannot be determined.
 - **`ice`**, **`webrtc`**: `mdns_host_candidates` (or
   `Configuration.ice_mdns_candidates`) signals host candidates by a random
   `.local` name registered with the responder instead of by their addresses

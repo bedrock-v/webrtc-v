@@ -198,6 +198,24 @@ fn count_records(packet []u8) !(u16, int) {
 	return announced, seen
 }
 
+fn test_a_query_from_a_sender_without_a_known_interface_is_not_answered() ! {
+	mut responder := Responder.new(port: 0)!
+	defer {
+		responder.close()
+	}
+	responder.register('mine.local', [netaddr.IpAddr.v4(127, 0, 0, 1)])!
+
+	// The interface lookup is IPv4, so a sender it cannot route leaves the
+	// receiving interface unknown. The query is dropped rather than answered
+	// with every registered address: that fallback would disclose the other
+	// interfaces' addresses, which the scoping exists to prevent.
+	mut loopback_v6 := [16]u8{}
+	loopback_v6[15] = 1
+	v6_peer := net.new_ip6(9999, loopback_v6)
+	answer, _ := responder.answer(build_query([Ask{ name: 'mine.local' }]), v6_peer)
+	assert answer.len == 0
+}
+
 fn test_a_duplicate_address_is_answered_once() ! {
 	mut responder := Responder.new(port: 0)!
 	defer {
