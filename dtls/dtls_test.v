@@ -1004,3 +1004,58 @@ fn test_handshake_reads_a_finished_coalesced_with_its_change_cipher_spec() {
 	assert server.state() == .connected
 	assert client.srtp_keying_material()! == server.srtp_keying_material()!
 }
+
+fn test_close_sends_one_protected_warning() {
+	mut pair := run_handshake(Config{}, Config{})!
+	before := pair.client.send_sequence
+	pair.client.close()
+	pair.client.close()
+	assert pair.client.send_sequence == before + 1
+	records := pair.server.receive_records(time.second)!
+	assert records.len == 1
+	alert := records[0]
+	assert alert.epoch == 1
+	assert alert.content_type == .alert
+	assert alert.fragment == [alert_level_warning, alert_close_notify]
+	pair.server.handle_alert(alert) or {
+		assert err is ConnError && err.reason == .closed
+		assert pair.server.state() == .closed
+		return
+	}
+	assert false, 'close_notify should end the connection'
+}
+
+fn test_close_before_handshake_sends_nothing() {
+	mut pipe, _ := new_pipe_pair()
+	mut conn := Conn.new(pipe, role: .client, insecure_skip_fingerprint_verification: true)!
+	conn.close()
+	assert conn.state() == .closed
+	assert pipe.sent == 0
+}
+
+fn test_close_interrupts_server_waiting_for_client_hello() {
+	mut pipe, _ := new_pipe_pair()
+	mut conn := Conn.new(pipe,
+		role:                                   .server
+		insecure_skip_fingerprint_verification: true
+		retransmit_interval:                    20 * time.millisecond
+		handshake_timeout:                      5 * time.second
+	)!
+	handshake := spawn fn (mut c Conn) ! {
+		c.handshake()!
+	}(mut conn)
+	deadline := time.now().add(time.second)
+	for conn.state() == .new && time.now() < deadline {
+		time.sleep(time.millisecond)
+	}
+	assert conn.state() == .handshaking
+	conn.close()
+	handshake.wait() or {
+		assert err is ConnError && err.reason == .closed
+		assert conn.state() == .closed
+		assert pipe.sent == 0
+		assert time.now() < deadline
+		return
+	}
+	assert false, 'handshake succeeded after close'
+}

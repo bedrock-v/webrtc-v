@@ -751,6 +751,7 @@ pub fn (mut pc PeerConnection) close() {
 	pc.signaling = .closed
 	mut channels := pc.channels
 	mut association := pc.association
+	mut conn := pc.dtls_conn
 	mut agent := pc.agent
 	mut media := pc.media_transport
 	mut open := pc.open_channels.clone()
@@ -764,6 +765,9 @@ pub fn (mut pc PeerConnection) close() {
 	}
 	if association != unsafe { nil } {
 		association.close()
+	}
+	if conn != unsafe { nil } {
+		conn.close()
 	}
 	if media != unsafe { nil } {
 		// Before the agent, so the pump stops reading a socket that is about to

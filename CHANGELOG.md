@@ -37,6 +37,12 @@ breaking changes are listed under **Changed** with a migration note.
 
 ### Fixed
 
+- Closing a peer connection sends SCTP ABORT followed by DTLS `close_notify`
+  before closing the sockets. The peer can detect the close without waiting
+  for ICE consent to expire.
+- Closing a peer connection during setup could leave a background thread or
+  transport running. Setup now registers threads under the same lock used by
+  `close()` and checks for closure before attaching each transport.
 - Data channels now enforce the peer's receive limit on sends and the local
   advertised limit on reassembly. Missing `max-message-size` defaults to 65,536
   bytes. Zero removes the peer limit. Invalid or out of range unsigned 32-bit

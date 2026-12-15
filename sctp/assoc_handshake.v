@@ -14,7 +14,7 @@ import webrtc.internal.randutil
 // connect establishes the association and blocks until it is usable.
 pub fn (mut a Association) connect(timeout time.Duration) ! {
 	a.mu.lock()
-	if a.state != .closed {
+	if a.closed || a.threads.len > 0 || a.state != .closed {
 		state := a.state
 		a.mu.unlock()
 		return AssociationError{
@@ -23,9 +23,8 @@ pub fn (mut a Association) connect(timeout time.Duration) ! {
 		}
 	}
 	is_client := a.is_client
+	a.threads << spawn a.run()
 	a.mu.unlock()
-
-	a.start()
 
 	if is_client {
 		a.send_init()!
@@ -74,20 +73,18 @@ pub fn (mut a Association) connect(timeout time.Duration) ! {
 	}
 }
 
-// start launches the association loop.
-fn (mut a Association) start() {
-	a.mu.lock()
-	if a.closed || a.threads.len > 0 {
-		a.mu.unlock()
-		return
-	}
-	a.mu.unlock()
-	a.threads << spawn a.run()
-}
-
 // send_init sends the first chunk of the handshake.
 fn (mut a Association) send_init() ! {
 	a.mu.lock()
+	defer {
+		a.mu.unlock()
+	}
+	if a.closed {
+		return AssociationError{
+			reason: .closed
+			detail: 'the association closed before INIT'
+		}
+	}
 	init := Init{
 		initiate_tag:               a.my_verification_tag
 		advertised_receiver_window: a.my_receive_window
@@ -100,7 +97,6 @@ fn (mut a Association) send_init() ! {
 		parameters:                 a.negotiated_parameters()
 	}
 	a.set_state(.cookie_wait)
-	a.mu.unlock()
 
 	// An INIT is sent with a zero verification tag: the peer has not told us
 	// its tag yet, and this is the packet that asks for it.
@@ -260,6 +256,16 @@ pub fn (mut a Association) close() {
 	if a.closed {
 		a.mu.unlock()
 		return
+	}
+	if a.state == .established {
+		// An immediate close can't wait for the SHUTDOWN exchange. Send
+		// ABORT alone before DTLS goes away (RFC 4960 sections 3.3.7 and 9.1).
+		if body := marshal_error_causes([ErrorCause{ code: cause_user_initiated_abort }]) {
+			a.send_chunks_locked(a.peer_verification_tag, [RawChunk{
+				typ:   u8(ChunkType.abort)
+				value: body
+			}])
+		}
 	}
 	a.closed = true
 	a.torn_down = true

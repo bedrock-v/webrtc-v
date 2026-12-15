@@ -295,7 +295,7 @@ fn (mut c Conn) handle_alert(record Record) ! {
 	name := alert_description_name(description)
 
 	if description == alert_close_notify {
-		c.state = .closed
+		c.set_state(.closed)
 		return ConnError{
 			reason: .closed
 			detail: 'the peer closed the connection'
@@ -305,7 +305,7 @@ fn (mut c Conn) handle_alert(record Record) ! {
 		c.log.debug('peer sent a warning alert: ${name}')
 		return
 	}
-	c.state = .failed
+	c.set_state(.failed)
 	return ConnError{
 		reason: .alert
 		detail: 'peer sent a fatal alert: ${name}'

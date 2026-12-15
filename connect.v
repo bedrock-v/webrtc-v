@@ -42,9 +42,8 @@ fn (mut pc PeerConnection) maybe_start() {
 		return
 	}
 	pc.state = .connecting
-	pc.mu.unlock()
-
 	pc.threads << spawn pc.bring_up()
+	pc.mu.unlock()
 }
 
 // bring_up runs the transports in sequence.
@@ -111,6 +110,11 @@ fn (mut pc PeerConnection) connect_dtls() ! {
 	transport := if pc.has_media_section() {
 		media := MediaTransport.new(mut agent, config.logger)
 		pc.mu.lock()
+		if pc.closed {
+			pc.mu.unlock()
+			media.close()
+			return PeerError{ reason: .closed, detail: 'closed before DTLS setup' }
+		}
 		pc.media_transport = media
 		pc.mu.unlock()
 		dtls.Transport(media)
@@ -133,6 +137,10 @@ fn (mut pc PeerConnection) connect_dtls() ! {
 	}
 
 	pc.mu.lock()
+	if pc.closed {
+		pc.mu.unlock()
+		return PeerError{ reason: .closed, detail: 'closed before DTLS handshake' }
+	}
 	pc.dtls_conn = conn
 	pc.mu.unlock()
 
@@ -179,6 +187,10 @@ fn (mut pc PeerConnection) connect_sctp() ! {
 	}
 
 	pc.mu.lock()
+	if pc.closed {
+		pc.mu.unlock()
+		return PeerError{ reason: .closed, detail: 'closed before SCTP handshake' }
+	}
 	pc.association = association
 	pc.mu.unlock()
 
@@ -195,10 +207,14 @@ fn (mut pc PeerConnection) connect_sctp() ! {
 		logger:         config.logger
 	)
 	pc.mu.lock()
+	if pc.closed {
+		pc.mu.unlock()
+		manager.close()
+		return PeerError{ reason: .closed, detail: 'closed during SCTP setup' }
+	}
 	pc.channels = manager
-	pc.mu.unlock()
-
 	pc.threads << spawn pc.accept_channels()
+	pc.mu.unlock()
 	pc.log.debug('SCTP associated, data channels ready')
 }
 
@@ -271,7 +287,7 @@ fn (mut pc PeerConnection) watch() {
 		pc.mu.lock()
 		mut agent := pc.agent
 		mut association := pc.association
-		needs_sctp := pc.association != unsafe { nil }
+		mut conn := pc.dtls_conn
 		pc.mu.unlock()
 
 		if agent == unsafe { nil } {
@@ -285,11 +301,23 @@ fn (mut pc PeerConnection) watch() {
 			else {}
 		}
 
-		if next == .connected && needs_sctp {
-			match association.state() {
-				.aborted { next = .failed }
-				.closed { next = .disconnected }
-				else {}
+		// A media only connection has no SCTP reader, and nothing else reads DTLS.
+		// This read is what notices a close_notify from the peer.
+		if association == unsafe { nil } {
+			conn.read(10 * time.millisecond) or {}
+		}
+		if conn.state() in [.closed, .failed] {
+			next = .failed
+		}
+		if association != unsafe { nil } {
+			state := association.state()
+			if state == .aborted || next == .failed {
+				// A closed DTLS transport returns immediately on every read.
+				// Stop the SCTP reader before leaving the watch loop.
+				association.close()
+				next = .failed
+			} else if state == .closed && next == .connected {
+				next = .disconnected
 			}
 		}
 		pc.set_state(next)

@@ -12,6 +12,10 @@ import time
 // splitting would break that guarantee for a caller that is relying on it -
 // SCTP above this layer is.
 pub fn (mut c Conn) write(data []u8) !int {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
 	if c.state != .connected {
 		return ConnError{
 			reason: .wrong_state
@@ -40,10 +44,11 @@ pub fn (mut c Conn) read(timeout time.Duration) ![]u8 {
 		c.buffered.delete(0)
 		return out
 	}
-	if c.state != .connected {
+	state := c.state()
+	if state != .connected {
 		return ConnError{
 			reason: .wrong_state
-			detail: 'the connection is ${c.state}, not connected'
+			detail: 'the connection is ${state}, not connected'
 		}
 	}
 
