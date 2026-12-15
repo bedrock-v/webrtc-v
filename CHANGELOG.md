@@ -17,14 +17,18 @@ breaking changes are listed under **Changed** with a migration note.
   (or asks from a non-5353 port) and multicast otherwise, and closing the
   responder announces every name with a zero TTL as RFC 6762 section 10.1
   requires. It binds the multicast DNS port with the reuse options set before
-  the bind, joins the group and sets the multicast TTL, so it hears queries
-  without relying on a system responder having joined the group already.
+  the bind, joins the group on every interface and sets the multicast TTL, so it
+  hears queries without relying on a system responder having joined the group
+  already, and an answer only carries addresses of the interface the query
+  arrived on.
 - **`ice`**, **`webrtc`**: `mdns_host_candidates` (or
   `Configuration.ice_mdns_candidates`) signals host candidates by a random
   `.local` name registered with the responder instead of by their addresses
   (RFC 8828), so the addresses reach nothing that could not reach them anyway.
   Gathering fails rather than falling back to addresses when the responder
-  cannot bind. `mdns_responder` lets agents share one responder.
+  cannot bind, and a failed gathering keeps reporting the failure instead of
+  turning into a silent success on the next call. `mdns_responder` lets agents
+  share one responder.
 - **`sctp`**: message interleaving (RFC 8260). I-DATA and I-FORWARD-TSN are
   offered in the supported extensions of INIT and INIT ACK and used when the
   peer offers them too, with fragments of different streams sent in turn. A peer
