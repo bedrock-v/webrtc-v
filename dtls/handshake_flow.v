@@ -13,33 +13,49 @@ import webrtc.internal.randutil
 
 // handshake runs the handshake to completion.
 //
-// It blocks. On return the connection is either connected or failed, and a
+// It blocks until the connection is established, fails or is closed. A
 // failed connection is not retryable: the ephemeral keys and the transcript
 // belong to the attempt that failed.
 pub fn (mut c Conn) handshake() ! {
+	c.mu.lock()
 	if c.state != .new {
+		state := c.state
+		c.mu.unlock()
 		return ConnError{
 			reason: .wrong_state
-			detail: 'handshake has already been attempted; this connection is ${c.state}'
+			detail: 'handshake has already been attempted; this connection is ${state}'
 		}
 	}
 	c.state = .handshaking
+	c.mu.unlock()
 	deadline := time.now().add(c.config.handshake_timeout)
 
 	if c.is_client {
 		c.run_client(deadline) or {
-			c.state = .failed
+			c.set_state(.failed)
 			return err
 		}
 	} else {
 		c.run_server(deadline) or {
-			c.state = .failed
+			c.set_state(.failed)
 			return err
 		}
 	}
 
-	c.state = .connected
+	c.set_state(.connected)
+	c.check_handshake_open()!
 	c.log.info('handshake complete as ${c.role()}${c.srtp_note()}')
+}
+
+// A socket closed during a flight wakes the reader just like a timeout.
+// Retrying against that socket would keep close waiting for the handshake deadline.
+fn (c &Conn) check_handshake_open() ! {
+	if c.state() == .closed {
+		return ConnError{
+			reason: .closed
+			detail: 'closed during handshake'
+		}
+	}
 }
 
 fn (c &Conn) srtp_note() string {
@@ -122,6 +138,7 @@ fn (mut c Conn) run_client(deadline time.Time) ! {
 		}
 		c.saw_retransmission = false
 		records := c.receive_records(interval) or {
+			c.check_handshake_open()!
 			c.log.debug('retransmitting the client flight')
 			c.retransmit_flight(flight)!
 			interval = double_capped(interval)
@@ -274,6 +291,7 @@ fn (mut c Conn) run_server(deadline time.Time) ! {
 		}
 		c.saw_retransmission = false
 		records_in := c.receive_records(interval) or {
+			c.check_handshake_open()!
 			c.log.debug('retransmitting the server flight')
 			c.retransmit_flight(flight)!
 			interval = double_capped(interval)
@@ -361,6 +379,7 @@ fn (mut c Conn) await_client_hello(deadline time.Time, flight Flight) !ClientHel
 		}
 		c.saw_retransmission = false
 		records := c.receive_records(interval) or {
+			c.check_handshake_open()!
 			if flight.handshake_records.len > 0 {
 				c.log.debug('retransmitting the HelloVerifyRequest')
 				c.retransmit_flight(flight)!
@@ -410,6 +429,7 @@ fn (mut c Conn) await_peer_finished(flight Flight, recv_cipher RecordCipher, exp
 		}
 		c.saw_retransmission = false
 		records := c.receive_records(interval) or {
+			c.check_handshake_open()!
 			c.log.debug('retransmitting the final flight')
 			c.retransmit_flight(flight)!
 			interval = double_capped(interval)

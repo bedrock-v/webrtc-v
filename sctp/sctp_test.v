@@ -1377,3 +1377,38 @@ fn test_large_peer_limit_doesnt_disable_the_local_send_limit() {
 	}
 	assert false, 'oversized send accepted'
 }
+
+fn test_close_sends_one_user_initiated_abort() {
+	mut sender, mut receiver := new_pipe_pair()
+	mut a := Association.new(sender, role: .client)!
+	a.state = .established
+	a.peer_verification_tag = 1234
+	a.close()
+	a.close()
+	assert sender.sent == 1
+	packet := Packet.decode(receiver.read(time.second)!, default_max_chunks)!
+	assert packet.verification_tag == 1234
+	assert packet.chunks.len == 1
+	chunk := packet.chunks[0]
+	assert chunk.chunk_type()? == .abort
+	assert chunk.flags == 0
+	causes := unmarshal_error_causes(chunk.value)!
+	assert causes.len == 1
+	assert causes[0].code == cause_user_initiated_abort
+}
+
+fn test_close_without_established_association_sends_nothing() {
+	mut sender, _ := new_pipe_pair()
+	mut a := Association.new(sender, role: .client)!
+	a.close()
+	assert sender.sent == 0
+}
+
+fn test_close_after_transport_loss_still_finishes() {
+	mut sender, _ := new_pipe_pair()
+	mut a := Association.new(sender, role: .client)!
+	a.state = .established
+	sender.close()
+	a.close()
+	assert a.state() == .closed
+}

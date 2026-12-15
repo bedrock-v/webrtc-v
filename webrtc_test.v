@@ -624,3 +624,37 @@ fn test_a_media_section_does_not_overwrite_the_message_size() {
 	remote := parse_remote_description(text)!
 	assert remote.max_message_size == 262144
 }
+
+fn test_peer_notices_close_before_ice_consent_expires() {
+	for data_channel in [true, false] {
+		mut caller := PeerConnection.new(logger: quiet_logger())!
+		mut callee := PeerConnection.new(logger: quiet_logger())!
+		defer {
+			caller.close()
+			callee.close()
+		}
+		if data_channel {
+			caller.create_data_channel('close')!
+		} else {
+			caller.add_media(.audio, .sendrecv, [opus_48000_2])!
+			callee.add_media(.audio, .sendrecv, [opus_48000_2])!
+		}
+		negotiate(mut caller, mut callee)!
+		caller.wait_connected(30 * time.second)!
+		callee.wait_connected(30 * time.second)!
+
+		deadline := time.now().add(2 * time.second)
+		caller.close()
+		for time.now() < deadline && callee.connection_state() !in [.failed, .closed] {
+			time.sleep(10 * time.millisecond)
+		}
+		assert callee.connection_state() in [.failed, .closed]
+		assert time.now() < deadline
+		if data_channel {
+			assert callee.connection_state() == .failed
+			assert callee.statistics().sctp_state? == .aborted
+		} else {
+			assert callee.statistics().dtls_state? == .closed
+		}
+	}
+}

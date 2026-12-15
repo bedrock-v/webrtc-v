@@ -2,6 +2,7 @@ module dtls
 
 import crypto.ecdsa
 import crypto.sha256
+import sync
 import time
 import webrtc.internal.codec
 import webrtc.logging
@@ -242,6 +243,9 @@ mut:
 	config    Config
 	log       logging.Logger
 
+	// Serialize close with writes so that the alert and application records
+	// can't reuse a sequence number. Never hold this across a receive.
+	mu        &sync.Mutex = sync.new_mutex()
 	is_client bool
 	state     State
 
@@ -342,7 +346,20 @@ pub fn Conn.new(transport Transport, config Config) !&Conn {
 // state returns the connection's current state.
 @[inline]
 pub fn (c &Conn) state() State {
+	mut mu := c.mu
+	mu.lock()
+	defer {
+		mu.unlock()
+	}
 	return c.state
+}
+
+fn (mut c Conn) set_state(state State) {
+	c.mu.lock()
+	if c.state != .closed {
+		c.state = state
+	}
+	c.mu.unlock()
 }
 
 // role returns which side of the handshake this connection took.
@@ -376,7 +393,7 @@ pub fn (c &Conn) selected_srtp_profile() ?srtp.Profile {
 // on the DTLS role, not on the ICE role: the client's key protects what the
 // client sends.
 pub fn (c &Conn) srtp_keying_material() ![]u8 {
-	if c.state != .connected {
+	if c.state() != .connected {
 		return ConnError{
 			reason: .wrong_state
 			detail: 'keying material is only available after the handshake completes'
@@ -418,12 +435,15 @@ pub fn (c &Conn) srtp_contexts() !(&srtp.Context, &srtp.Context) {
 	return outbound, inbound
 }
 
-// close marks the connection closed. It does not send a close_notify alert,
-// because in WebRTC the transport below is torn down at the same moment and an
-// alert would be sent into a socket that is already going away.
+// close sends close_notify once under the negotiated keys. The transport
+// may already be gone and teardown never depends on delivery (RFC 5246 section 7.2.1).
 pub fn (mut c Conn) close() {
-	if c.state == .closed {
-		return
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	if c.state == .connected {
+		c.send_records(.alert, [[alert_level_warning, alert_close_notify]]) or {}
 	}
 	c.state = .closed
 }
