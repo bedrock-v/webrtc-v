@@ -32,7 +32,18 @@ pub fn (mut a Agent) gather() ! {
 		}
 	}
 	if a.gathering_done {
+		state := a.state
+		failure := a.gather_failure
 		a.mu.unlock()
+		// A failed gathering is not retried by returning quietly: the caller
+		// would take silence for success and wait for candidates that will
+		// never come.
+		if state == .failed {
+			return AgentError{
+				reason: .no_candidates
+				detail: if failure != '' { failure } else { 'gathering failed earlier' }
+			}
+		}
 		return
 	}
 	a.gathering_done = true
@@ -73,7 +84,13 @@ pub fn (mut a Agent) gather() ! {
 	// privacy request has failed and gathering stops here rather than
 	// disclosing the addresses it was meant to hide.
 	if a.config.mdns_host_candidates && policy == .all {
-		a.open_mdns_responder()!
+		a.open_mdns_responder() or {
+			a.mu.lock()
+			a.set_state(.failed)
+			a.gather_failure = err.msg()
+			a.mu.unlock()
+			return err
+		}
 	}
 
 	// A socket exists for every address whatever the policy: the policy
@@ -280,7 +297,11 @@ fn (mut a Agent) mdns_hostname(address netaddr.IpAddr) !string {
 // CSPRNG, because the name is the only thing standing between the address and
 // anything that sees the signalling.
 fn mdns_name() !string {
-	b := randutil.bytes(16)!
+	mut b := randutil.bytes(16)!
+	// RFC 4122 version 4 and variant bits: the draft asks for a UUID, and
+	// random bytes without them are not one.
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
 	return '${b[0..4].hex()}-${b[4..6].hex()}-${b[6..8].hex()}-${b[8..10].hex()}-${b[10..16].hex()}.local'
 }
 

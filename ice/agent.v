@@ -392,6 +392,9 @@ mut:
 	last_activity time.Time
 
 	gathering_done bool
+	// gather_failure is why gathering failed, kept so a later gather() reports
+	// the failure instead of silently succeeding.
+	gather_failure string
 	// started marks the agent loop and the socket readers as running.
 	started bool
 	closed  bool

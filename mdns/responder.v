@@ -63,6 +63,10 @@ mut:
 	// addresses it stands for.
 	names map[string][]netaddr.IpAddr
 	mu    &sync.Mutex = sync.new_mutex()
+	// send_mu serializes building and sending a reply against withdrawing a
+	// name: an answer being built must not go out after the goodbye for the
+	// same name.
+	send_mu &sync.Mutex = sync.new_mutex()
 	// closed is read by the answer thread and written by close, so it is
 	// guarded rather than a plain bool.
 	closed  bool
@@ -149,13 +153,19 @@ pub fn (mut r Responder) register(name string, addresses []netaddr.IpAddr) ! {
 // would take every other caller's names with it.
 pub fn (mut r Responder) unregister(name string) {
 	key := name.trim_right('.').to_lower()
+	// The send lock is taken before the name is removed, so a reply that is
+	// already being built either finishes first or finds the name gone: none
+	// can go out after the goodbye.
+	r.send_mu.lock()
 	r.mu.lock()
 	if r.closed {
 		r.mu.unlock()
+		r.send_mu.unlock()
 		return
 	}
 	addresses := r.names[key] or {
 		r.mu.unlock()
+		r.send_mu.unlock()
 		return
 	}
 	r.names.delete(key)
@@ -173,6 +183,7 @@ pub fn (mut r Responder) unregister(name string) {
 			conn.write_to(group, goodbye) or {}
 		}
 	}
+	r.send_mu.unlock()
 }
 
 // start answers queries in the background until close.
@@ -207,12 +218,15 @@ fn (mut r Responder) run() {
 		if n <= 0 {
 			continue
 		}
+		r.send_mu.lock()
 		answer, unicast := r.answer(buf[..n], peer)
 		if answer.len == 0 {
+			r.send_mu.unlock()
 			continue
 		}
 		destination := if unicast { peer } else { group }
 		conn.write_to(destination, answer) or {}
+		r.send_mu.unlock()
 	}
 }
 
@@ -241,6 +255,16 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	_ := reader.u16('authority count') or { return []u8{}, false }
 	_ := reader.u16('additional count') or { return []u8{}, false }
 
+	// Which interface the query came in on, so a reply never carries an
+	// address from another network card. The lookup is allowed to fail - an
+	// unusual stack, or a peer address the kernel cannot route - and then
+	// every registered address is answered rather than none.
+	mut receiving := ?netaddr.IpAddr(none)
+	peer_address := transport.socket_addr_from_net(peer) or { netaddr.SocketAddr{} }
+	if peer_address.is_valid() {
+		receiving = transport.local_address_for(peer_address)
+	}
+
 	mut echoed := []EchoedQuestion{}
 	mut asked := []Question{}
 	mut unicast := false
@@ -264,6 +288,11 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 			continue
 		}
 		for address in addresses {
+			if local := receiving {
+				if !same_interface(address, local) {
+					continue
+				}
+			}
 			if qtype != type_any && qtype != record_type_for(address.family) {
 				continue
 			}
@@ -296,7 +325,19 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	// its answer has to go straight back to it (RFC 6762 section 6.7).
 	legacy := (peer.port() or { 0 }) != multicast_dns_port
 	unicast = unicast || legacy
+	response := r.build_response(id, echoed, asked, legacy, unicast) or {
+		return []u8{}, false
+	}
+	return response, unicast
+}
 
+// build_response encodes the reply for a set of answered questions, or none
+// when nothing fits in a datagram.
+//
+// It is separate from answer() because the size limit is a property of the
+// encoder, not of a query: a test can hand it more records than a datagram can
+// hold without a registered name having to be on the receiving interface.
+fn (r &Responder) build_response(id u16, echoed []EchoedQuestion, asked []Question, legacy bool, unicast bool) ?[]u8 {
 	// A legacy reply is a conventional DNS reply: it repeats the query's id
 	// and question, and drops the multicast-only fields (RFC 6762 section
 	// 6.7). The question is encoded before the header for the same reason the
@@ -334,7 +375,7 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 		count++
 	}
 	if count == 0 {
-		return []u8{}, false
+		return none
 	}
 
 	// RFC 6762 section 18.1: a multicast response carries a zero id, because
@@ -349,7 +390,7 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	w.u16(0)
 	w.bytes(question_body.buf)
 	w.bytes(body.buf)
-	return w.buf, unicast
+	return w.buf
 }
 
 // EchoedQuestion is one question as it arrived, kept so a legacy reply can
@@ -373,6 +414,37 @@ fn record_type_for(family netaddr.Family) u16 {
 		.ipv4 { type_a }
 		.ipv6 { type_aaaa }
 	}
+}
+
+// same_interface reports whether address belongs to the interface that owns
+// local.
+//
+// The routing lookup says which local address a query arrived on; this finds
+// that interface and checks the registered address is one of its addresses, so
+// a peer on one link is never told about another link's addresses. The direct
+// equality first keeps the common case free of interface enumeration.
+fn same_interface(address netaddr.IpAddr, local netaddr.IpAddr) bool {
+	if address.equal(local) {
+		return true
+	}
+	interfaces := net.interfaces() or { return false }
+	for entry in interfaces {
+		mut has_local := false
+		mut has_address := false
+		for candidate in entry.addrs {
+			parsed := netaddr.IpAddr.parse(candidate) or { continue }
+			if parsed.equal(local) {
+				has_local = true
+			}
+			if parsed.equal(address) {
+				has_address = true
+			}
+		}
+		if has_local {
+			return has_address
+		}
+	}
+	return false
 }
 
 // close sends a goodbye for every registered name and stops answering.

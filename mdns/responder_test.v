@@ -222,19 +222,20 @@ fn test_a_crowded_name_is_capped_at_one_datagram() ! {
 	defer {
 		responder.close()
 	}
-	mut addresses := []netaddr.IpAddr{}
+	mut asked := []Question{}
 	for i in 0 .. 200 {
-		addresses << netaddr.IpAddr.v4(10, 1, u8(i / 256), u8(i % 256))
+		asked << Question{
+			name:    'many.local'
+			address: netaddr.IpAddr.v4(10, 1, u8(i / 256), u8(i % 256))
+		}
 	}
-	responder.register('many.local', addresses)!
-
-	peer := net.new_ip(9999, [u8(127), 0, 0, 1])
-	answer, _ := responder.answer(build_query([Ask{ name: 'many.local' }]), peer)
-	assert answer.len > 0
+	answer := responder.build_response(1, []EchoedQuestion{}, asked, false, true) or {
+		return error('no response was built')
+	}
 	assert answer.len <= max_response
 	announced, seen := count_records(answer)!
 	assert announced == seen
-	assert int(announced) < addresses.len
+	assert int(announced) < asked.len
 }
 
 fn test_unicast_is_decided_by_answered_questions_and_the_sender() ! {

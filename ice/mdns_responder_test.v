@@ -46,19 +46,21 @@ fn test_mdns_host_candidates_are_named_and_answered() ! {
 
 	mut named := ?Candidate(none)
 	for candidate in agent.local_candidates() {
-		if candidate.hostname != '' {
+		// IPv4: the responder socket is IPv4, so a query can only reach it
+		// over IPv4.
+		if candidate.hostname != '' && candidate.address.ip.family == .ipv4 {
 			named = candidate
 			break
 		}
 	}
-	candidate := named or { return error('no host candidate carries an mDNS name') }
+	candidate := named or { return error('no IPv4 host candidate carries an mDNS name') }
 	assert candidate.hostname.ends_with('.local')
 
-	mut conn := net.listen_udp('127.0.0.1:0')!
+	mut conn := net.listen_udp('0.0.0.0:0')!
 	defer {
 		conn.close() or {}
 	}
-	destination := transport.socket_addr_to_net(netaddr.SocketAddr.parse('127.0.0.1:${responder.port}')!)!
+	destination := transport.socket_addr_to_net(netaddr.SocketAddr.new(candidate.address.ip, responder.port))!
 	conn.write_to(destination, query_for(candidate.hostname, candidate.address.ip.family))!
 	conn.set_read_timeout(2 * time.second)
 	mut buf := []u8{len: 4096}
@@ -84,19 +86,17 @@ fn test_host_candidates_carry_addresses_by_default() ! {
 	}
 }
 
-// ask_responder sends query to the responder and returns the reply, or an
-// empty slice when nothing answers within timeout.
-fn ask_responder(responder &mdns.Responder, query []u8, timeout time.Duration) []u8 {
-	mut conn := net.listen_udp('127.0.0.1:0') or { return []u8{} }
+// ask_responder sends query to the responder through destination and returns
+// the reply, or an empty slice when nothing answers within timeout.
+fn ask_responder(responder &mdns.Responder, query []u8, destination netaddr.IpAddr, timeout time.Duration) []u8 {
+	mut conn := net.listen_udp('0.0.0.0:0') or { return []u8{} }
 	defer {
 		conn.close() or {}
 	}
-	destination := transport.socket_addr_to_net(netaddr.SocketAddr.parse('127.0.0.1:${responder.port}') or {
-		return []u8{}
-	}) or {
+	address := transport.socket_addr_to_net(netaddr.SocketAddr.new(destination, responder.port)) or {
 		return []u8{}
 	}
-	conn.write_to(destination, query) or { return []u8{} }
+	conn.write_to(address, query) or { return []u8{} }
 	conn.set_read_timeout(timeout)
 	mut buf := []u8{len: 4096}
 	n, _ := conn.read(mut buf) or { return []u8{} }
@@ -118,7 +118,8 @@ fn test_closing_an_agent_withdraws_its_names_from_a_shared_responder() ! {
 
 	mut named := []Candidate{}
 	for candidate in agent.local_candidates() {
-		if candidate.hostname != '' {
+		// IPv4 only: the responder socket is IPv4.
+		if candidate.hostname != '' && candidate.address.ip.family == .ipv4 {
 			named << candidate
 		}
 	}
@@ -126,7 +127,7 @@ fn test_closing_an_agent_withdraws_its_names_from_a_shared_responder() ! {
 	// Positive control: while the agent is open, its names are answered.
 	for candidate in named {
 		query := query_for(candidate.hostname, candidate.address.ip.family)
-		assert ask_responder(responder, query, 2 * time.second).len > 0
+		assert ask_responder(responder, query, candidate.address.ip, 2 * time.second).len > 0
 	}
 
 	agent.close()
@@ -135,8 +136,38 @@ fn test_closing_an_agent_withdraws_its_names_from_a_shared_responder() ! {
 	// stop: they point at an address this connection no longer has.
 	for candidate in named {
 		query := query_for(candidate.hostname, candidate.address.ip.family)
-		assert ask_responder(responder, query, 500 * time.millisecond).len == 0
+		assert ask_responder(responder, query, candidate.address.ip, 500 * time.millisecond).len == 0
 	}
 	responder.register('still-here.local', [netaddr.IpAddr.v4(127, 0, 0, 1)])!
-	assert ask_responder(responder, query_for('still-here.local', .ipv4), 2 * time.second).len > 0
+	assert ask_responder(responder, query_for('still-here.local', .ipv4), netaddr.IpAddr.v4(127, 0, 0, 1),
+		2 * time.second).len > 0
+}
+
+fn test_mdns_names_are_uuid_v4() ! {
+	for _ in 0 .. 8 {
+		name := mdns_name()!
+		assert name.ends_with('.local')
+		uuid := name[..36]
+		// RFC 4122: the version nibble is 4 and the variant nibble is 10xx.
+		assert uuid[14] == `4`
+		assert uuid[19] in [`8`, `9`, `a`, `b`]
+	}
+}
+
+fn test_a_failed_gather_is_not_reported_as_success() ! {
+	mut agent := Agent.new()!
+	defer {
+		agent.close()
+	}
+	// The state a gathering that failed on its way to the responder leaves:
+	// the guard is set, so a second call must not return quietly.
+	agent.mu.lock()
+	agent.gathering_done = true
+	agent.gather_failure = 'the responder could not bind'
+	agent.set_state(.failed)
+	agent.mu.unlock()
+
+	mut message := ''
+	agent.gather() or { message = err.msg() }
+	assert message.contains('the responder could not bind')
 }
