@@ -11,8 +11,8 @@ permissions:
 
 env:
   VFLAGS: -no-parallel
-  V_REF: 6f23f7a6f4b83a328c29b4a935d3f7d49887c20a
-  VC_REF: 8af812feb76c678abd86a8e682fd9ab2790e519c
+  V_REF: ca53dafec079afb91b70478295396207a3d4bbc3
+  VC_REF: 64d58141a332dae2fc35117b5a24e36771f65066
 
 jobs:
   verify:
