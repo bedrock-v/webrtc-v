@@ -415,8 +415,10 @@ fn record_type_for(family netaddr.Family) u16 {
 	}
 }
 
-// One query can ask about many names. Share the lookup across its questions
-// but read fresh addresses for the next packet in case the interface changed.
+// InterfaceAddresses checks which registered addresses belong to the interface
+// a query arrived on and a peer on one link is never told about another
+// link's addresses. Each packet gets a fresh lookup only if an address
+// differs from the receiving address.
 struct InterfaceAddresses {
 	local netaddr.IpAddr
 mut:
@@ -424,6 +426,7 @@ mut:
 	addresses []netaddr.IpAddr
 }
 
+// owns reads the interface list at most once per query even if the lookup fails.
 fn (mut i InterfaceAddresses) owns(address netaddr.IpAddr) bool {
 	if address.equal(i.local) {
 		return true
@@ -435,6 +438,8 @@ fn (mut i InterfaceAddresses) owns(address netaddr.IpAddr) bool {
 	return i.addresses.any(it.equal(address))
 }
 
+// addresses_on_interface_of returns the addresses on the interface that owns
+// local, or an empty list if enumeration fails or no interface owns local.
 fn addresses_on_interface_of(local netaddr.IpAddr) []netaddr.IpAddr {
 	interfaces := net.interfaces() or { return [] }
 	mut parsed := []netaddr.IpAddr{}
