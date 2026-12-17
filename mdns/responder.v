@@ -263,8 +263,9 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 	// the routing table cannot name the interface, the query is dropped rather
 	// than answered with every registered address.
 	peer_address := transport.socket_addr_from_net(peer) or { return []u8{}, false }
-	receiving := transport.local_address_for(peer_address) or { return []u8{}, false }
-
+	mut receiving := InterfaceAddresses{
+		local: transport.local_address_for(peer_address) or { return []u8{}, false }
+	}
 	mut echoed := []EchoedQuestion{}
 	mut asked := []Question{}
 	mut unicast := false
@@ -288,10 +289,10 @@ fn (r &Responder) answer(datagram []u8, peer net.Addr) ([]u8, bool) {
 			continue
 		}
 		for address in addresses {
-			if !same_interface(address, receiving) {
+			if qtype != type_any && qtype != record_type_for(address.family) {
 				continue
 			}
-			if qtype != type_any && qtype != record_type_for(address.family) {
+			if !receiving.owns(address) {
 				continue
 			}
 			mut known := false
@@ -414,35 +415,44 @@ fn record_type_for(family netaddr.Family) u16 {
 	}
 }
 
-// same_interface reports whether address belongs to the interface that owns
-// local.
-//
-// The routing lookup says which local address a query arrived on; this finds
-// that interface and checks the registered address is one of its addresses, so
-// a peer on one link is never told about another link's addresses. The direct
-// equality first keeps the common case free of interface enumeration.
-fn same_interface(address netaddr.IpAddr, local netaddr.IpAddr) bool {
-	if address.equal(local) {
+// One query can ask about many names. Share the lookup across its questions
+// but read fresh addresses for the next packet in case the interface changed.
+struct InterfaceAddresses {
+	local netaddr.IpAddr
+mut:
+	loaded    bool
+	addresses []netaddr.IpAddr
+}
+
+fn (mut i InterfaceAddresses) owns(address netaddr.IpAddr) bool {
+	if address.equal(i.local) {
 		return true
 	}
-	interfaces := net.interfaces() or { return false }
+	if !i.loaded {
+		i.loaded = true
+		i.addresses = addresses_on_interface_of(i.local)
+	}
+	return i.addresses.any(it.equal(address))
+}
+
+fn addresses_on_interface_of(local netaddr.IpAddr) []netaddr.IpAddr {
+	interfaces := net.interfaces() or { return [] }
+	mut parsed := []netaddr.IpAddr{}
 	for entry in interfaces {
+		parsed.clear()
 		mut has_local := false
-		mut has_address := false
 		for candidate in entry.addrs {
-			parsed := netaddr.IpAddr.parse(candidate) or { continue }
-			if parsed.equal(local) {
+			address := netaddr.IpAddr.parse(candidate) or { continue }
+			if address.equal(local) {
 				has_local = true
 			}
-			if parsed.equal(address) {
-				has_address = true
-			}
+			parsed << address
 		}
 		if has_local {
-			return has_address
+			return parsed
 		}
 	}
-	return false
+	return []
 }
 
 // close sends a goodbye for every registered name and stops answering.
