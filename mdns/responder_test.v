@@ -42,7 +42,27 @@ fn test_responder_answers_an_a_query() ! {
 	assert address.str() == '127.0.0.1'
 }
 
+// The responder filters out addresses that belong to no local interface.
+// Docker and CI hosts with IPv6 disabled may have no ::1 to advertise.
+fn has_ipv6_loopback() bool {
+	interfaces := net.interfaces() or { return false }
+	loopback := netaddr.IpAddr.parse('::1') or { return false }
+	for entry in interfaces {
+		for candidate in entry.addrs {
+			parsed := netaddr.IpAddr.parse(candidate) or { continue }
+			if parsed.equal(loopback) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 fn test_responder_answers_an_aaaa_query() ! {
+	if !has_ipv6_loopback() {
+		eprintln('skip: ::1 is not on any interface, IPv6 looks disabled')
+		return
+	}
 	mut responder := Responder.new(port: 0)!
 	defer {
 		responder.close()
