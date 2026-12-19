@@ -11,6 +11,9 @@ breaking changes are listed under **Changed** with a migration note.
 
 ### Added
 
+- `PeerConnection.wait_state_change` waits for the connection state to differ
+  from the supplied state and returns the latest state. `wait_connected` now
+  uses it instead of polling every 5 ms.
 - **`mdns`**: `mdns.Responder` answers A and AAAA queries for a registered
   `.local` name, so an application can signal a name rather than its addresses.
   A query is answered unicast when the querier sets the unicast-response bit

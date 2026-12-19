@@ -30,9 +30,10 @@ mut:
 	session_id  u64
 	version     u64
 
-	signaling  SignalingState  = .stable
-	state      ConnectionState = .new
-	is_offerer bool
+	signaling     SignalingState  = .stable
+	state         ConnectionState = .new
+	state_changed chan bool       = chan bool{}
+	is_offerer    bool
 	// role is settled from the `a=setup` exchange and decides which end is the
 	// DTLS client - and therefore the SCTP client, and which data channel
 	// stream identifiers each end may use.
@@ -732,11 +733,24 @@ fn (mut pc PeerConnection) is_closed() bool {
 
 fn (mut pc PeerConnection) set_state(state ConnectionState) {
 	pc.mu.lock()
-	if pc.state != state && pc.state != .closed {
-		pc.log.info('connection state ${pc.state} -> ${state}')
-		pc.state = state
-	}
+	previous := pc.state
+	changed := pc.set_state_locked(state)
 	pc.mu.unlock()
+	if changed {
+		pc.log.info('connection state ${previous} -> ${state}')
+	}
+}
+
+// set_state_locked wakes everyone waiting on the old state.
+// The caller holds pc.mu.
+fn (mut pc PeerConnection) set_state_locked(state ConnectionState) bool {
+	if pc.state == state || pc.state == .closed {
+		return false
+	}
+	pc.state = state
+	pc.state_changed.close()
+	pc.state_changed = chan bool{}
+	return true
 }
 
 // close tears the connection down. It is safe to call more than once.
@@ -747,7 +761,7 @@ pub fn (mut pc PeerConnection) close() {
 		return
 	}
 	pc.closed = true
-	pc.state = .closed
+	pc.set_state_locked(.closed)
 	pc.signaling = .closed
 	mut channels := pc.channels
 	mut association := pc.association

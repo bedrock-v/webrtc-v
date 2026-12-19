@@ -667,6 +667,48 @@ fn test_sctp_shutdown_closes_data_chans_and_keeps_media_connected() {
 	assert callee.connection_state() == .failed
 }
 
+fn test_wait_state_change_returns_the_latest_state_or_times_out() {
+	mut pc := PeerConnection.new(logger: quiet_logger())!
+	defer {
+		pc.close()
+	}
+	assert pc.wait_state_change(.connecting, 0)! == .new
+	pc.wait_state_change(.new, 20 * time.millisecond) or {
+		assert err is PeerError && err.reason == .timed_out
+		return
+	}
+	assert false
+}
+
+fn test_close_wakes_all_state_waiters() {
+	mut pc := PeerConnection.new(logger: quiet_logger())!
+	first := spawn pc.wait_state_change(.new, 2 * time.second)
+	second := spawn pc.wait_state_change(.new, 2 * time.second)
+	time.sleep(20 * time.millisecond)
+	pc.close()
+	first_state := first.wait()!
+	second_state := second.wait()!
+	assert first_state == .closed
+	assert second_state == .closed
+}
+
+fn test_wait_connected_reports_timeout_failure_and_close() {
+	mut pc := PeerConnection.new(logger: quiet_logger())!
+	expect_wait_connected_error(mut pc, .timed_out)
+	pc.set_state(.failed)
+	expect_wait_connected_error(mut pc, .transport)
+	pc.close()
+	expect_wait_connected_error(mut pc, .closed)
+}
+
+fn expect_wait_connected_error(mut pc PeerConnection, reason PeerErrorReason) {
+	pc.wait_connected(20 * time.millisecond) or {
+		assert err is PeerError && err.reason == reason
+		return
+	}
+	assert false
+}
+
 fn test_peer_notices_close_before_ice_consent_expires() {
 	for data_channel in [true, false] {
 		mut caller := PeerConnection.new(logger: quiet_logger())!
@@ -686,11 +728,10 @@ fn test_peer_notices_close_before_ice_consent_expires() {
 		callee.wait_connected(30 * time.second)!
 
 		deadline := time.now().add(2 * time.second)
+		waiter := spawn callee.wait_state_change(.connected, 2 * time.second)
 		caller.close()
-		for time.now() < deadline && callee.connection_state() !in [.failed, .closed] {
-			time.sleep(10 * time.millisecond)
-		}
-		assert callee.connection_state() in [.failed, .closed]
+		state := waiter.wait()!
+		assert state == .failed
 		assert time.now() < deadline
 		if data_channel {
 			assert callee.connection_state() == .failed

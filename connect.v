@@ -41,7 +41,7 @@ fn (mut pc PeerConnection) maybe_start() {
 		pc.mu.unlock()
 		return
 	}
-	pc.state = .connecting
+	pc.set_state_locked(.connecting)
 	pc.threads << spawn pc.bring_up()
 	pc.mu.unlock()
 }
@@ -326,14 +326,49 @@ fn (mut pc PeerConnection) watch() {
 	}
 }
 
+// wait_state_change blocks until the connection state differs from last
+// and returns the current state, thereby skipping any states in between.
+// Once the state is .closed it never changes again, so waiting on .closed
+// always times out.
+pub fn (mut pc PeerConnection) wait_state_change(last ConnectionState, timeout time.Duration) !ConnectionState {
+	timer := time.new_stopwatch()
+	for {
+		// Take both under the same lock so a change between the check and
+		// the select closes the very channel we are about to wait on.
+		pc.mu.lock()
+		state := pc.state
+		changed := pc.state_changed
+		pc.mu.unlock()
+		if state != last {
+			return state
+		}
+		remaining := timeout - timer.elapsed()
+		if remaining <= 0 {
+			break
+		}
+		select {
+			_ := <-changed {
+			}
+			remaining {
+				break
+			}
+		}
+	}
+	return PeerError{
+		reason: .timed_out
+		detail: 'connection state did not change within ${timeout.milliseconds()}ms'
+	}
+}
+
 // wait_connected blocks until the transports are up.
 //
 // It exists because the bring-up is asynchronous and most callers, having
 // exchanged an offer and an answer, simply want to wait for the result.
 pub fn (mut pc PeerConnection) wait_connected(timeout time.Duration) ! {
-	deadline := time.now().add(timeout)
-	for time.now() < deadline {
-		match pc.connection_state() {
+	timer := time.new_stopwatch()
+	mut state := pc.connection_state()
+	for timer.elapsed() < timeout {
+		match state {
 			.connected {
 				return
 			}
@@ -352,7 +387,7 @@ pub fn (mut pc PeerConnection) wait_connected(timeout time.Duration) ! {
 			else {}
 		}
 
-		time.sleep(5 * time.millisecond)
+		state = pc.wait_state_change(state, timeout - timer.elapsed()) or { break }
 	}
 	return PeerError{
 		reason: .timed_out
