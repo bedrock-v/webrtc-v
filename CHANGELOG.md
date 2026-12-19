@@ -37,6 +37,7 @@ breaking changes are listed under **Changed** with a migration note.
 
 ### Fixed
 
+- A graceful SCTP shutdown now closes the data channels without marking the peer connection `disconnected`.
 - Closing a peer connection sends SCTP ABORT followed by DTLS `close_notify`
   before closing the sockets. The peer can detect the close without waiting
   for ICE consent to expire.
