@@ -326,8 +326,10 @@ fn (mut pc PeerConnection) watch() {
 	}
 }
 
-// wait_state_change blocks until the connection state differs from last.
-// It returns the latest state, thereby, intermediate states may be skipped.
+// wait_state_change blocks until the connection state differs from last
+// and returns the current state, thereby skipping any states in between.
+// Once the state is .closed it never changes again, so waiting on .closed
+// always times out.
 pub fn (mut pc PeerConnection) wait_state_change(last ConnectionState, timeout time.Duration) !ConnectionState {
 	timer := time.new_stopwatch()
 	for {
