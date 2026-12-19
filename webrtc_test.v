@@ -625,6 +625,48 @@ fn test_a_media_section_does_not_overwrite_the_message_size() {
 	assert remote.max_message_size == 262144
 }
 
+fn test_sctp_shutdown_closes_data_chans_and_keeps_media_connected() {
+	mut caller := PeerConnection.new(logger: quiet_logger())!
+	mut callee := PeerConnection.new(logger: quiet_logger())!
+	defer {
+		caller.close()
+		callee.close()
+	}
+	caller.add_media(.audio, .sendrecv, [opus_48000_2])!
+	callee.add_media(.audio, .sendrecv, [opus_48000_2])!
+	mut sender := caller.create_data_channel('shutdown')!
+	negotiate(mut caller, mut callee)!
+	caller.wait_connected(30 * time.second)!
+	callee.wait_connected(30 * time.second)!
+
+	mut receiver := callee.accept_data_channel(10 * time.second)!
+	caller.association.shutdown(2 * time.second)!
+	deadline := time.now().add(2 * time.second)
+	for time.now() < deadline && (sender.state() != .closed || receiver.state() != .closed) {
+		time.sleep(10 * time.millisecond)
+	}
+	assert sender.state() == .closed
+	assert receiver.state() == .closed
+	assert caller.connection_state() == .connected
+	stats := callee.statistics()
+	assert stats.sctp_state? == .closed
+	assert stats.dtls_state? == .connected
+	assert stats.ice.state in [.connected, .completed]
+	assert stats.connection_state == .connected
+
+	packet := rtp_test_packet()
+	caller.send_rtp(packet)!
+	received := callee.recv_rtp(2 * time.second)!
+	assert received.header.ssrc == packet.header.ssrc
+
+	caller.close()
+	close_deadline := time.now().add(2 * time.second)
+	for time.now() < close_deadline && callee.connection_state() != .failed {
+		time.sleep(10 * time.millisecond)
+	}
+	assert callee.connection_state() == .failed
+}
+
 fn test_peer_notices_close_before_ice_consent_expires() {
 	for data_channel in [true, false] {
 		mut caller := PeerConnection.new(logger: quiet_logger())!

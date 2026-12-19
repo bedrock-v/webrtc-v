@@ -280,17 +280,17 @@ fn (mut pc PeerConnection) accept_channels() {
 // watch follows the transports after the connection is up, so that a path that
 // dies is reported rather than silently stopping.
 fn (mut pc PeerConnection) watch() {
+	pc.mu.lock()
+	mut agent := pc.agent
+	mut association := pc.association
+	mut conn := pc.dtls_conn
+	pc.mu.unlock()
+	if agent == unsafe { nil } {
+		return
+	}
+	mut sctp_active := association != unsafe { nil }
 	for {
 		if pc.is_closed() {
-			return
-		}
-		pc.mu.lock()
-		mut agent := pc.agent
-		mut association := pc.association
-		mut conn := pc.dtls_conn
-		pc.mu.unlock()
-
-		if agent == unsafe { nil } {
 			return
 		}
 		ice_state := agent.state()
@@ -301,23 +301,21 @@ fn (mut pc PeerConnection) watch() {
 			else {}
 		}
 
-		// A media only connection has no SCTP reader, and nothing else reads DTLS.
-		// This read is what notices a close_notify from the peer.
-		if association == unsafe { nil } {
+		// Without an SCTP reader, watch must read DTLS to notice close_notify.
+		if !sctp_active {
 			conn.read(10 * time.millisecond) or {}
 		}
 		if conn.state() in [.closed, .failed] {
 			next = .failed
 		}
-		if association != unsafe { nil } {
+		if sctp_active {
 			state := association.state()
-			if state == .aborted || next == .failed {
-				// A closed DTLS transport returns immediately on every read.
-				// Stop the SCTP reader before leaving the watch loop.
-				association.close()
+			if state == .aborted {
 				next = .failed
-			} else if state == .closed && next == .connected {
-				next = .disconnected
+			}
+			if state == .closed || next == .failed {
+				association.close()
+				sctp_active = false
 			}
 		}
 		pc.set_state(next)
