@@ -1006,6 +1006,7 @@ fn test_a_receive_on_a_closed_association_fails_rather_than_delivering_nothing()
 struct IdleLink {
 mut:
 	writes int
+	mtu    int = 1200
 }
 
 fn (mut l IdleLink) write(data []u8) !int {
@@ -1018,7 +1019,7 @@ fn (mut l IdleLink) read(timeout time.Duration) ![]u8 {
 }
 
 fn (l &IdleLink) max_write() int {
-	return 1200
+	return l.mtu
 }
 
 fn established_receiver(window u32) &Association {
@@ -1616,4 +1617,20 @@ fn test_both_success_results_restart_numbering() {
 			}
 		}
 	}
+}
+
+fn test_reset_queue_tracks_mtu_changes() {
+	mut link := &IdleLink{}
+	mut a := Association.new(link, role: .server)!
+	a.state = .established
+	a.resets.enabled = true
+	assert a.reset_stream(2)
+	a.tick_reconfig()
+	a.send(2, ppid_binary, []u8{len: 1000}, true)!
+	assert a.resets.queued_chunks == 1
+
+	link.mtu = 600
+	a.handle_reset_response(0, reset_performed)
+	assert a.pending.len == 2
+	assert a.resets.queued_chunks == 0
 }

@@ -21,10 +21,11 @@ fn (r &ResetRequest) includes(id u16) bool {
 }
 
 struct ResetSend {
-	ppid     u32
-	body     []u8
-	ordered  bool
-	deadline ?time.Time
+	fragments int
+	ppid      u32
+	body      []u8
+	ordered   bool
+	deadline  ?time.Time
 }
 
 // StreamResets keeps the two request sequences independent. Only one request
@@ -126,7 +127,7 @@ fn (mut a Association) handle_reset_response(sequence u32, result u32) {
 		}
 		for message in a.resets.queued[id] {
 			a.resets.queued_bytes -= u64(message.body.len)
-			a.resets.queued_chunks -= 1 + (message.body.len - 1) / a.payload_limit()
+			a.resets.queued_chunks -= message.fragments
 			a.queue_message(id, message.ppid, message.body, message.ordered, message.deadline)
 		}
 		a.resets.queued.delete(id)

@@ -92,10 +92,11 @@ pub fn (mut a Association) send(stream_identifier u16, payload_protocol_identifi
 	// Assigning an SSN or MID now would guess which sequence space to use.
 	if stream_identifier in a.resets.pending {
 		a.resets.queued[stream_identifier] << ResetSend{
-			ppid:     ppid
-			body:     body.clone()
-			ordered:  ordered
-			deadline: deadline
+			fragments: fragments
+			ppid:      ppid
+			body:      body.clone()
+			ordered:   ordered
+			deadline:  deadline
 		}
 		a.resets.queued_bytes += u64(size)
 		a.resets.queued_chunks += fragments
