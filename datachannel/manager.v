@@ -19,6 +19,8 @@ pub const max_channels = 512
 
 // Message is what an application reads from a channel.
 pub struct Message {
+	// present keeps a queued empty message distinct from a closed channel's zero value.
+	present bool
 pub:
 	// is_string distinguishes a text message from a binary one. It is carried
 	// in the SCTP payload protocol identifier, not in the bytes, which is how
@@ -138,9 +140,11 @@ pub fn (e ChannelError) code() int {
 // Channel is one data channel.
 pub struct Channel {
 mut:
-	manager &Manager    = unsafe { nil }
-	mu      &sync.Mutex = sync.new_mutex()
-	state   ChannelState
+	manager        &Manager    = unsafe { nil }
+	mu             &sync.Mutex = sync.new_mutex()
+	state          ChannelState
+	incoming_reset bool
+	outgoing_reset bool
 	// inbound carries messages to the application.
 	inbound chan Message = chan Message{cap: 128}
 pub:

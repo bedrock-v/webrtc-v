@@ -180,11 +180,12 @@ fn (mut a Association) handle_chunk(chunk RawChunk) ! {
 				a.log.warn('peer reported ${cause_name(cause.code)}')
 			}
 		}
-		.ecne, .cwr, .reconfig {
-			// Explicit congestion notification and stream reconfiguration are
-			// not implemented. Ignoring them is safe: the association continues
-			// with its own congestion control, and a channel closed through
-			// RECONFIG is instead closed by the layer above.
+		.reconfig {
+			if a.resets.enabled && a.state == .established {
+				a.handle_reconfig(chunk.value)!
+			}
+		}
+		.ecne, .cwr {
 			a.log.debug('ignoring a ${typ} chunk')
 		}
 	}
@@ -203,6 +204,7 @@ fn (mut a Association) tick() {
 	a.expire_queued()
 	a.expire_retransmissions()
 	a.fill_congestion_window()
+	a.tick_reconfig()
 	a.maybe_shutdown()
 	a.flush()
 }

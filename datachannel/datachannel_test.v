@@ -118,7 +118,8 @@ mut:
 	closed  bool
 	// drop_next discards this many outgoing datagrams, which is how a lost
 	// message is arranged for.
-	drop_next int
+	drop_next       int
+	omit_extensions bool
 }
 
 fn new_pipe_pair() (&PipeTransport, &PipeTransport) {
@@ -151,7 +152,13 @@ fn (mut p PipeTransport) write(data []u8) !int {
 	}
 
 	mut peer := p.peer
-	copy := data.clone()
+	mut copy := data.clone()
+	if p.omit_extensions && data[sctp.packet_header_size] == u8(sctp.ChunkType.init) {
+		// Keep just the fixed INIT fields to emulate a legacy SCTP peer
+		mut packet := sctp.Packet.decode(data, 1)!
+		packet.chunks[0] = sctp.RawChunk{ typ: u8(sctp.ChunkType.init), value: packet.chunks[0].value[..16].clone() }
+		copy = packet.marshal()!
+	}
 	select {
 		peer.inbound <- copy {
 		}
@@ -427,10 +434,10 @@ fn test_send_on_a_closed_channel_is_refused() {
 	}
 
 	mut channel := endpoints.client.create('closing', ChannelOptions{}, 5 * time.second)!
-	endpoints.server.accept(5 * time.second)!
+	mut peer := endpoints.server.accept(5 * time.second)!
 
 	channel.close()
-	assert channel.state() == .closed
+	wait_for_close(mut channel, mut peer)!
 	channel.send_text('too late') or {
 		assert err is ChannelError
 		if err is ChannelError {
@@ -539,4 +546,63 @@ fn test_a_receive_on_a_closed_channel_fails_rather_than_delivering_nothing() {
 		assert false, 'a closed channel returned a ${message.data.len}-byte message'
 	}
 	sender.close()
+}
+
+fn wait_for_close(mut left Channel, mut right Channel) ! {
+	deadline := time.now().add(2 * time.second)
+	for time.now() < deadline {
+		if left.state() == .closed && right.state() == .closed { return }
+		time.sleep(5 * time.millisecond)
+	}
+	return error('channel states after reset: ${left.state()}, ${right.state()}')
+}
+
+fn test_peer_reset_preserves_queued_msgs_and_leaves_other_chans_open() {
+	mut endpoints := connect_endpoints()!
+	defer { endpoints.shutdown() }
+	mut client := endpoints.client.create('first', ChannelOptions{}, 5 * time.second)!
+	mut server := endpoints.server.accept(5 * time.second)!
+	mut other := endpoints.client.create('other', ChannelOptions{}, 5 * time.second)!
+	mut peer := endpoints.server.accept(5 * time.second)!
+	payload := []u8{len: 65536, init: 42}
+	server.send_binary(payload)!
+	server.send_text('')!
+	server.close()
+	wait_for_close(mut client, mut server)!
+	assert client.recv(time.second)!.data == payload
+	assert client.recv(time.second)!.is_string
+	other.send_text('still open')!
+	assert peer.recv(time.second)!.text() == 'still open'
+	client.recv(time.second) or {
+		assert err is ChannelError && err.reason == .closed
+		return
+	}
+	assert false
+}
+
+fn test_close_stays_local_without_reconfig() {
+	mut client_pipe, mut server_pipe := new_pipe_pair()
+	client_pipe.omit_extensions = true
+	mut endpoints := connect_endpoints_over(mut client_pipe, mut server_pipe)!
+	defer { endpoints.shutdown() }
+	mut client := endpoints.client.create_negotiated(0, 'legacy', ChannelOptions{})!
+	mut server := endpoints.server.create_negotiated(0, 'legacy', ChannelOptions{})!
+	server.close()
+	assert server.state() == .closed
+	assert client.state() == .open
+}
+
+fn test_simultaneous_close_survives_a_lost_reset() {
+	mut client_pipe, mut server_pipe := new_pipe_pair()
+	mut endpoints := connect_endpoints_over(mut client_pipe, mut server_pipe)!
+	defer { endpoints.shutdown() }
+	mut client := endpoints.client.create_negotiated(0, 'both', ChannelOptions{})!
+	mut server := endpoints.server.create_negotiated(0, 'both', ChannelOptions{})!
+	client_pipe.mu.lock()
+	client_pipe.drop_next = 1
+	client_pipe.mu.unlock()
+	client.close()
+	assert client.state() == .closing
+	server.close()
+	wait_for_close(mut client, mut server)!
 }

@@ -243,6 +243,7 @@ mut:
 	// seen_duplicates are TSNs received again since the last acknowledgement.
 	seen_duplicates []u32
 
+	resets                    StreamResets
 	peer_supports_forward_tsn bool
 	interleaving              bool
 	// reliability is the per-stream partial reliability policy; a stream with no

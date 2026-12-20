@@ -53,11 +53,12 @@ pub fn (mut a Association) send(stream_identifier u16, payload_protocol_identifi
 	// Reserve room for the whole message before allocating fragments or
 	// consuming a sequence number. Empty messages cost one padding byte.
 	size := if data.len == 0 { 1 } else { data.len }
-	mut bytes := u64(size)
+	mut bytes := u64(size) + a.resets.queued_bytes
 	for _, pending in a.pending_bytes {
 		bytes += pending
 	}
-	mut chunks := a.pending.len + a.inflight.len + 1 + (size - 1) / limit
+	fragments := 1 + (size - 1) / limit
+	mut chunks := a.pending.len + a.inflight.len + fragments + a.resets.queued_chunks
 	for _, queue in a.stream_queues {
 		chunks += queue.len
 	}
@@ -81,6 +82,32 @@ pub fn (mut a Association) send(stream_identifier u16, payload_protocol_identifi
 		}
 	}
 
+	policy := a.reliability[stream_identifier] or { Reliability{} }
+	mut deadline := ?time.Time(none)
+	if lifetime := policy.max_packet_lifetime {
+		deadline = time.now().add(lifetime)
+	}
+
+	// RFC 6525 section 5.1.2 A1. The peer may still deny the reset.
+	// Assigning an SSN or MID now would guess which sequence space to use.
+	if stream_identifier in a.resets.pending {
+		a.resets.queued[stream_identifier] << ResetSend{
+			ppid:     ppid
+			body:     body.clone()
+			ordered:  ordered
+			deadline: deadline
+		}
+		a.resets.queued_bytes += u64(size)
+		a.resets.queued_chunks += fragments
+		return
+	}
+	a.queue_message(stream_identifier, ppid, body, ordered, deadline)
+	a.fill_congestion_window()
+	a.flush()
+}
+
+fn (mut a Association) queue_message(stream_identifier u16, ppid u32, body []u8, ordered bool, deadline ?time.Time) {
+	limit := a.payload_limit()
 	mut stream := a.outbound[stream_identifier] or {
 		OutboundStream{
 			identifier: stream_identifier
@@ -90,16 +117,8 @@ pub fn (mut a Association) send(stream_identifier u16, payload_protocol_identifi
 	mid := if a.interleaving { stream.next_message_identifier(ordered) } else { u32(0) }
 	a.outbound[stream_identifier] = stream
 
-	policy := a.reliability[stream_identifier] or { Reliability{} }
-	mut deadline := ?time.Time(none)
-	if lifetime := policy.max_packet_lifetime {
-		deadline = time.now().add(lifetime)
-	}
-
 	if a.interleaving {
 		a.queue_interleaved(stream_identifier, ppid, mid, body, ordered, limit, deadline)
-		a.fill_congestion_window()
-		a.flush()
 		return
 	}
 	mut offset := 0
@@ -125,12 +144,9 @@ pub fn (mut a Association) send(stream_identifier u16, payload_protocol_identifi
 		a.my_next_tsn++
 		offset += chunk
 	}
-
-	a.fill_congestion_window()
-	a.flush()
 }
 
-// recv returns the next complete message, waiting up to timeout.
+// recv returns the next complete message or stream event, waiting up to timeout.
 pub fn (mut a Association) recv(timeout time.Duration) !Message {
 	if a.is_closed() {
 		return AssociationError{
@@ -143,7 +159,7 @@ pub fn (mut a Association) recv(timeout time.Duration) !Message {
 	a.drain_held()
 	select {
 		message := <-a.delivered {
-			if message.data.len == 0 {
+			if message.event == .data && message.data.len == 0 {
 				// A receive on a closed channel succeeds with the zero value in
 				// V 0.5.2. No real message is empty - RFC 4960 forbids an empty
 				// DATA chunk, and RFC 8831 gives an empty application message a
@@ -172,12 +188,12 @@ pub fn (mut a Association) recv(timeout time.Duration) !Message {
 	}
 }
 
-// try_recv returns a message if one is already queued.
+// try_recv returns a message or stream event if one is already queued.
 pub fn (mut a Association) try_recv() ?Message {
 	a.drain_held()
 	select {
 		message := <-a.delivered {
-			if message.data.len == 0 {
+			if message.event == .data && message.data.len == 0 {
 				// The zero value of a closed channel, not a message: see recv.
 				return none
 			}
@@ -259,7 +275,9 @@ pub fn (mut a Association) buffered_amount(stream_identifier u16) u64 {
 	defer {
 		a.mu.unlock()
 	}
-	return a.pending_bytes[stream_identifier] or { 0 }
+	mut bytes := a.pending_bytes[stream_identifier] or { u64(0) }
+	for message in a.resets.queued[stream_identifier] { bytes += u64(message.body.len) }
+	return bytes
 }
 
 // bytes_in_flight is how much unacknowledged data is outstanding.
@@ -346,6 +364,7 @@ fn (mut a Association) advance_cumulative_ack() ! {
 		a.out_of_order.delete(next)
 		a.last_received_tsn = next
 		a.deliver(data)!
+		a.finish_deferred_reset()
 	}
 }
 
@@ -381,8 +400,14 @@ fn (mut a Association) deliver(data Data) ! {
 // forward queues a message for the application. The caller must hold the mutex.
 fn (mut a Association) forward(message Message) {
 	a.drain_held_locked()
+	// Reset notifications carry no payload and therefore can't be bounded
+	// by the receive window. Bound their backlog by the stream count.
+	if message.event != .data && a.resets.held >= 2 * int(a.config.streams) {
+		a.abort('too many unread stream reset notifications')
+		return
+	}
 	if a.held_len() > 0 {
-		a.held << message
+		a.hold_message(message)
 		return
 	}
 	select {
@@ -394,9 +419,14 @@ fn (mut a Association) forward(message Message) {
 			// reliability the stream promised, so the message is kept and the
 			// receive window is what tells the peer to slow down.
 			a.log.warn('delivery queue full; message on stream ${message.stream_identifier} held')
-			a.held << message
+			a.hold_message(message)
 		}
 	}
+}
+
+fn (mut a Association) hold_message(message Message) {
+	if message.event != .data { a.resets.held++ }
+	a.held << message
 }
 
 // drain_held moves the backlog into the delivery queue, for callers that don't
@@ -425,6 +455,7 @@ fn (mut a Association) drain_held_locked() {
 				// bytes stay charged for the lifetime of the association and the
 				// window shrinks by every message that ever had to wait.
 				a.discharge(u32(message.data.len))
+				if message.event != .data { a.resets.held-- }
 				a.held[index] = Message{}
 				moved++
 			}
@@ -773,6 +804,30 @@ fn (mut a Association) handle_forward_tsn(forward ForwardTsn) {
 	if !tsn_after(forward.new_cumulative_tsn, a.last_received_tsn) {
 		return
 	}
+	// Apply skips from the old stream before resetting its sequence space.
+	// Data beyond the boundary must see the new SSN or MID (RFC 6525 §5.2.2).
+	if reset := a.resets.deferred {
+		if tsn_after(forward.new_cumulative_tsn, reset.last_tsn) {
+			a.apply_forward_tsn(ForwardTsn{
+				...forward
+				new_cumulative_tsn: reset.last_tsn
+				streams:            forward.streams.filter(reset.includes(it.identifier))
+			})
+			a.apply_forward_tsn(ForwardTsn{
+				...forward
+				streams: forward.streams.filter(!reset.includes(it.identifier))
+			})
+			a.advance_cumulative_ack() or {}
+			a.schedule_sack(true)
+			return
+		}
+	}
+	a.apply_forward_tsn(forward)
+	a.advance_cumulative_ack() or {}
+	a.schedule_sack(true)
+}
+
+fn (mut a Association) apply_forward_tsn(forward ForwardTsn) {
 	// Everything in the range that never arrived is gone for good; holding the
 	// gap open would stall every ordered stream behind it.
 	//
@@ -818,8 +873,7 @@ fn (mut a Association) handle_forward_tsn(forward ForwardTsn) {
 		a.inbound[stream.identifier] = inbound
 	}
 
-	a.advance_cumulative_ack() or {}
-	a.schedule_sack(true)
+	a.finish_deferred_reset()
 }
 
 fn max_u32(a u32, b u32) u32 {

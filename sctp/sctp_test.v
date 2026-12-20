@@ -1412,3 +1412,180 @@ fn test_close_after_transport_loss_still_finishes() {
 	a.close()
 	assert a.state() == .closed
 }
+
+fn test_deferred_reset_preserves_order() {
+	for interleaved in [false, true] {
+		mut a := established_receiver(4096)
+		a.resets.enabled = true
+		a.resets.expected = 42
+		request := hex.decode('000d00120000002a00000000000000020001')!
+		a.handle_reconfig(request)!
+		a.handle_reconfig(request)!
+		assert a.control_queue.last() == reconfig_chunk([reset_response(42, reset_in_progress)])
+		a.handle_data(Data{ ...whole_message(3, 1, 0, 3), interleaved: interleaved })!
+		a.handle_data(Data{ ...whole_message(2, 1, 1, 2), interleaved: interleaved, message_identifier: 1 })!
+		assert a.try_recv() == none
+		a.handle_data(Data{ ...whole_message(1, 1, 0, 1), interleaved: interleaved })!
+		assert a.recv(time.second)!.data.len == 1
+		assert a.recv(time.second)!.data.len == 2
+		assert a.try_recv()?.event == .incoming_reset
+		assert a.recv(time.second)!.data.len == 3
+		a.handle_reconfig(request)!
+		assert a.control_queue.last() == reconfig_chunk([reset_response(42, reset_performed)])
+		assert a.try_recv() == none
+		a.handle_data(Data{ ...whole_message(4, 1, 1, 4), interleaved: interleaved, message_identifier: 1 })!
+		assert a.recv(time.second)!.data.len == 4
+		assert a.receive_buffered == 0
+	}
+}
+
+fn test_forward_tsn_completes_reset() {
+	for interleaved in [false, true] {
+		mut a := established_receiver(4096)
+		a.handle_data(Data{ ...whole_message(1, 1, 0, 5), interleaved: interleaved, end: false })!
+		a.handle_reconfig(hex.decode('000d00120000000000000000000000020001')!)!
+		a.handle_data(Data{ ...whole_message(3, 1, 0, 7), interleaved: interleaved })!
+		a.handle_forward_tsn(ForwardTsn{ new_cumulative_tsn: 4, interleaved: interleaved })
+		assert a.recv(time.second)!.event == .incoming_reset
+		assert a.recv(time.second)!.data.len == 7
+		assert a.receive_buffered == 0
+	}
+}
+
+fn test_reset_all_follows_held_data() {
+	mut a := established_receiver(4096)
+	for tsn in 1 .. 260 {
+		a.handle_data(whole_message(u32(tsn), u16(tsn % 2), u16((tsn - 1) / 2), 1))!
+	}
+	assert a.held_len() > 0
+	a.handle_reconfig(hex.decode('000d0010000000050000000000000103')!)!
+	assert a.control_queue.last() == reconfig_chunk([reset_response(5, reset_bad_sequence)])
+	a.handle_reconfig(hex.decode('000d0010000000000000000000000103')!)!
+	for _ in 1 .. 260 {
+		assert a.recv(time.second)!.event == .data
+	}
+	assert a.recv(time.second)!.event == .all_incoming_reset
+	for id in 0 .. 2 {
+		assert a.inbound[u16(id)].next_sequence == 0
+	}
+	assert a.receive_buffered == 0
+}
+
+fn test_reset_retries_and_batching() {
+	mut a := established_receiver(4096)
+	a.negotiate_extensions(Init{ initial_tsn: 8, parameters: a.negotiated_parameters() })
+	a.my_next_tsn = 10
+	a.resets.next = 55
+	assert a.reset_stream(2)
+	a.send(2, ppid_binary, [u8(1)], true)!
+	assert a.buffered_amount(2) == 1
+	assert 2 !in a.outbound
+	a.tick_reconfig()
+	first := a.control_queue.last()
+	assert first.value == hex.decode('000d00120000003700000007000000090002')!
+	assert a.reset_stream(3)
+	assert a.reset_stream(4)
+	a.handle_reset_response(54, reset_performed)
+	a.tick_reconfig()
+	assert a.control_queue.len == 1
+	a.handle_reset_response(55, reset_in_progress)
+	a.resets.deadline = time.now()
+	a.tick_reconfig()
+	assert a.resets.retries == 0
+	assert a.control_queue.last() == first
+	a.resets.deadline = time.now()
+	a.tick_reconfig()
+	assert a.resets.retries == 1
+	a.handle_reconfig(hex.decode('0010000c0000003700000001')!)!
+	assert a.recv(time.second)!.event == .outgoing_reset
+	assert a.stream_queues[2][0].data.message_identifier == 0
+	assert a.resets.queued_bytes == 0 && a.resets.queued_chunks == 0
+	a.tick_reconfig()
+	assert a.resets.inflight == [u16(3), 4]
+	a.resets.retries = a.config.max_retransmits
+	a.resets.deadline = time.now()
+	a.tick_reconfig()
+	assert a.state() == .aborted
+}
+
+fn test_reset_restarts_numbering() {
+	for interleaved in [false, true] {
+		mut pair := connect_pair(Config{ message_interleaving: interleaved, partial_reliability: false })!
+		defer {
+			pair.client.close()
+			pair.server.close()
+		}
+		payload := []u8{len: 65536, init: 42}
+		pair.client.send(3, ppid_binary, payload, true)!
+		pair.client.send(3, ppid_binary, [u8(1)], false)!
+		assert pair.client.reset_stream(3)
+		assert pair.server.recv(2 * time.second)!.data == payload
+		assert pair.server.recv(2 * time.second)!.unordered
+		assert pair.server.recv(2 * time.second)!.event == .incoming_reset
+		assert pair.client.recv(2 * time.second)!.event == .outgoing_reset
+		pair.client.send(3, ppid_binary, [u8(2)], true)!
+		assert pair.server.recv(2 * time.second)!.data == [u8(2)]
+		pair.client.mu.lock()
+		stream := pair.client.outbound[3]
+		pair.client.mu.unlock()
+		assert stream.next_unordered_mid == 0
+		if interleaved {
+			assert stream.next_ordered_mid == 1
+		} else {
+			assert stream.next_sequence == 1
+		}
+	}
+}
+
+fn test_invalid_reset_requests() {
+	mut a := established_receiver(4096)
+	a.negotiate_extensions(Init{})
+	assert !a.reset_stream(1)
+	for raw in ['', '000d0004', '000d000800000000', '000d001100000000000000000000000000',
+		'0010000800000000', '000e00090000000000'] {
+		a.handle_reconfig(hex.decode(raw)!) or { continue }
+		assert false, 'accepted malformed RE-CONFIG ${raw}'
+	}
+	assert a.control_queue.len == 0
+	a.handle_reconfig(hex.decode('000e000800000000')!)!
+	assert a.control_queue.last() == reconfig_chunk([reset_response(0, reset_denied)])
+}
+
+fn test_paired_reset_at_sequence_wrap() {
+	mut a := established_receiver(4096)
+	a.resets.expected = 0xffffffff
+	request := hex.decode('000d0012ffffffff000000000000000000020000000e000800000000')!
+	a.handle_reconfig(request)!
+	assert a.resets.expected == 1
+	assert a.recv(time.second)!.event == .incoming_reset
+	reply := reconfig_chunk([reset_response(0xffffffff, reset_performed),
+		reset_response(0, reset_denied)])
+	assert a.control_queue.last() == reply
+	a.handle_reconfig(request)!
+	assert a.control_queue.last() == reply
+	assert a.try_recv() == none
+}
+
+fn test_second_reset_waits() {
+	mut a := established_receiver(4096)
+	a.handle_reconfig(hex.decode('000d00120000000000000000000000010001')!)!
+	a.handle_reconfig(hex.decode('000d00120000000100000000000000020002')!)!
+	assert a.resets.expected == 1
+	a.handle_data(whole_message(1, 1, 0, 1))!
+	assert a.recv(time.second)!.event == .data
+	event := a.recv(time.second)!
+	assert event.event == .incoming_reset && event.stream_identifier == 1
+	assert a.try_recv() == none
+}
+
+fn test_denied_reset_keeps_sequence() {
+	mut a := established_receiver(4096)
+	a.resets.enabled = true
+	a.send(2, ppid_binary, [u8(1)], true)!
+	assert a.reset_stream(2)
+	a.tick_reconfig()
+	a.send(2, ppid_binary, [u8(2)], true)!
+	a.handle_reset_response(0, reset_denied)
+	assert a.recv(time.second)!.event == .reset_denied
+	assert a.pending[0].stream_sequence_number == 1
+}

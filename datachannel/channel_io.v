@@ -35,9 +35,9 @@ pub fn (mut c Channel) buffered_amount() u64 {
 // exactly that reason.
 pub fn (mut c Channel) send(data []u8, is_string bool) ! {
 	c.mu.lock()
+	defer { c.mu.unlock() }
 	state := c.state
 	mut manager := c.manager
-	c.mu.unlock()
 
 	if state != .open {
 		return ChannelError{
@@ -82,10 +82,7 @@ pub fn (mut c Channel) send(data []u8, is_string bool) ! {
 pub fn (mut c Channel) recv(timeout time.Duration) !Message {
 	select {
 		message := <-c.inbound {
-			if message.data.len == 0 && c.state() == .closed {
-				// A receive on a closed channel succeeds with the zero value in
-				// V 0.5.2, so an empty message on a closed channel is the
-				// channel ending rather than something the peer sent.
+			if !message.present {
 				return ChannelError{
 					reason: .closed
 					detail: 'the channel is closed'
@@ -116,7 +113,7 @@ pub fn (mut c Channel) recv(timeout time.Duration) !Message {
 pub fn (mut c Channel) try_recv() ?Message {
 	select {
 		message := <-c.inbound {
-			if message.data.len == 0 && c.state() == .closed {
+			if !message.present {
 				// The zero value of a closed channel, not a message: see recv.
 				return none
 			}
@@ -129,21 +126,41 @@ pub fn (mut c Channel) try_recv() ?Message {
 	return none
 }
 
-// close marks the channel closed and releases its stream identifier.
-//
-// It does not tear down the SCTP stream: doing that properly needs the stream
-// reset of RFC 6525, which is on the roadmap. Until then the identifier is not
-// reused within the association, which is what keeps a closed channel's late
-// messages from being delivered to a new one.
+// close starts the outgoing reset. Stream identifiers remain reserved for
+// the lifetime of the association even after both directions have reset.
 pub fn (mut c Channel) close() {
 	c.mu.lock()
-	if c.state == .closed {
+	if c.state in [.closing, .closed] {
 		c.mu.unlock()
 		return
 	}
-	c.state = .closed
+	c.state = .closing
+	mut manager := c.manager
 	c.mu.unlock()
-	c.inbound.close()
+	if manager == unsafe { nil } || !manager.association.reset_stream(c.stream_identifier) {
+		c.mark_closed()
+	}
+}
+
+// handle_reset answers a peer's reset with our own (RFC 8831 section 6.7).
+// Either direction can complete first, including when both ends close at once.
+fn (mut c Channel) handle_reset(event sctp.StreamEvent) {
+	if event == .reset_denied {
+		c.mark_closed()
+		return
+	}
+	if event in [.incoming_reset, .all_incoming_reset] {
+		c.close()
+	}
+	c.mu.lock()
+	if event == .outgoing_reset {
+		c.outgoing_reset = true
+	} else {
+		c.incoming_reset = true
+	}
+	done := c.incoming_reset && c.outgoing_reset
+	c.mu.unlock()
+	if done { c.mark_closed() }
 }
 
 fn (mut c Channel) mark_open() {
@@ -166,7 +183,9 @@ fn (mut c Channel) mark_closed() {
 }
 
 fn (mut c Channel) deliver(message Message) bool {
-	if c.state() != .open {
+	c.mu.lock()
+	defer { c.mu.unlock() }
+	if c.state !in [.open, .closing] || c.incoming_reset {
 		return false
 	}
 	select {
@@ -202,6 +221,15 @@ fn (mut m Manager) run() {
 
 // route dispatches one SCTP message.
 fn (mut m Manager) route(message sctp.Message) {
+	if message.event == .all_incoming_reset {
+		m.mu.lock()
+		mut channels := m.channels.values()
+		m.mu.unlock()
+		for mut channel in channels {
+			channel.handle_reset(message.event)
+		}
+		return
+	}
 	if message.payload_protocol_identifier == sctp.ppid_dcep {
 		m.handle_dcep(message)
 		return
@@ -220,6 +248,10 @@ fn (mut m Manager) route(message sctp.Message) {
 	}
 	m.mu.unlock()
 
+	if message.event != .data {
+		channel.handle_reset(message.event)
+		return
+	}
 	is_string := message.payload_protocol_identifier == sctp.ppid_string
 		|| message.payload_protocol_identifier == sctp.ppid_string_empty
 		|| message.payload_protocol_identifier == sctp.ppid_string_partial
@@ -230,7 +262,7 @@ fn (mut m Manager) route(message sctp.Message) {
 		|| message.payload_protocol_identifier == sctp.ppid_binary_empty
 	data := if empty { []u8{} } else { message.data }
 
-	if !channel.deliver(Message{ is_string: is_string, data: data }) {
+	if !channel.deliver(Message{ present: true, is_string: is_string, data: data }) {
 		m.log.warn('channel on stream ${message.stream_identifier} is not accepting messages; dropped ${data.len} bytes')
 	}
 }

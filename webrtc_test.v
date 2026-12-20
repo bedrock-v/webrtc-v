@@ -388,6 +388,22 @@ fn test_a_data_channel_carries_messages_over_real_sockets() {
 		return
 	}
 	assert answer.typ == .answer
+
+	blocked := spawn sender.recv(2 * time.second)
+	receiver.close()
+	if _ := blocked.wait() {
+		assert false, 'a reset must wake recv with a closed error'
+	} else {
+		assert err is PeerError && err.reason == .closed
+	}
+	deadline := time.now().add(2 * time.second)
+	for receiver.state() != .closed && time.now() < deadline {
+		time.sleep(5 * time.millisecond)
+	}
+	assert sender.state() == .closed
+	assert receiver.state() == .closed
+	assert caller.connection_state() == .connected
+	assert callee.connection_state() == .connected
 }
 
 fn test_media_keys_are_established_over_real_sockets() {
