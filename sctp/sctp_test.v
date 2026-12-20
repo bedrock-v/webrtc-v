@@ -1589,3 +1589,31 @@ fn test_denied_reset_keeps_sequence() {
 	assert a.recv(time.second)!.event == .reset_denied
 	assert a.pending[0].stream_sequence_number == 1
 }
+
+fn test_both_success_results_restart_numbering() {
+	for result in [reset_performed, reset_nothing] {
+		for interleaved in [false, true] {
+			mut a := established_receiver(4096)
+			a.resets.enabled = true
+			a.interleaving = interleaved
+			a.outbound[2] = OutboundStream{
+				identifier:         2
+				next_sequence:      7
+				next_ordered_mid:   8
+				next_unordered_mid: 9
+			}
+			assert a.reset_stream(2)
+			a.tick_reconfig()
+			a.send(2, ppid_binary, [u8(1)], true)!
+			a.send(2, ppid_binary, [u8(2)], false)!
+			a.handle_reset_response(0, result)
+			assert a.recv(time.second)!.event == .outgoing_reset
+			if interleaved {
+				assert a.stream_queues[2][0].data.message_identifier == 0
+				assert a.stream_queues[2][1].data.message_identifier == 0
+			} else {
+				assert a.pending[0].stream_sequence_number == 0
+			}
+		}
+	}
+}

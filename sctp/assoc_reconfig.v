@@ -118,9 +118,10 @@ fn (mut a Association) handle_reset_response(sequence u32, result u32) {
 		a.resets.deadline = time.now().add(a.rto)
 		return
 	}
+	success := result in [reset_performed, reset_nothing]
 	for id in a.resets.inflight {
 		a.resets.pending.delete(id)
-		if result == reset_performed {
+		if success {
 			a.outbound.delete(id)
 		}
 		for message in a.resets.queued[id] {
@@ -131,7 +132,7 @@ fn (mut a Association) handle_reset_response(sequence u32, result u32) {
 		a.resets.queued.delete(id)
 		a.forward(Message{
 			stream_identifier: id
-			event:             if result in [reset_performed, reset_nothing] {
+			event:             if success {
 				StreamEvent.outgoing_reset
 			} else {
 				StreamEvent.reset_denied
