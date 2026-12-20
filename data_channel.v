@@ -188,6 +188,9 @@ pub fn (mut d DataChannel) recv(timeout time.Duration) !DataChannelMessage {
 	}
 
 	message := channel.recv(timeout) or {
+		if err is datachannel.ChannelError && err.reason == .closed {
+			return PeerError{ reason: .closed, detail: err.msg() }
+		}
 		if err is datachannel.ChannelError && err.reason == .timed_out {
 			return PeerError{
 				reason: .timed_out
@@ -218,13 +221,21 @@ pub fn (mut d DataChannel) try_recv() ?DataChannelMessage {
 	}
 }
 
-// close shuts the channel down.
+// close starts the stream reset. With RECONFIG the channel stays in closing
+// until both directions have reset.
 pub fn (mut d DataChannel) close() {
-	if d.closed {
+	// A close racing with bind_channel must reach the stream whichever
+	// side publishes its change first.
+	if d.connection == unsafe { nil } {
+		d.closed = true
 		return
 	}
-	d.closed = true
+	d.connection.mu.lock()
 	mut channel := d.channel
+	if channel == unsafe { nil } {
+		d.closed = true
+	}
+	d.connection.mu.unlock()
 	if channel != unsafe { nil } {
 		channel.close()
 	}
@@ -258,7 +269,9 @@ fn (mut pc PeerConnection) bind_channel(mut handle DataChannel) ! {
 	mut channel := pc.start_channel(handle.label, handle.options)!
 	pc.mu.lock()
 	handle.channel = channel
+	closed := handle.closed
 	pc.mu.unlock()
+	if closed { channel.close() }
 }
 
 // start_channel does the manager work both paths need.

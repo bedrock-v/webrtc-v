@@ -8,7 +8,17 @@ module sctp
 // are per stream, while acknowledgement and congestion control are per
 // association.
 
-// Message is a complete application message delivered out of a stream.
+// StreamEvent distinguishes reset notifications from application data.
+// An all-streams reset has no individual stream identifier.
+pub enum StreamEvent {
+	data
+	incoming_reset
+	all_incoming_reset
+	outgoing_reset
+	reset_denied
+}
+
+// Message carries application data or an ordered stream reset notification.
 pub struct Message {
 pub:
 	stream_identifier u16
@@ -17,6 +27,7 @@ pub:
 	payload_protocol_identifier u32
 	data                        []u8
 	unordered                   bool
+	event                       StreamEvent
 }
 
 // max_message_size bounds one reassembled message. The peer chooses how many
@@ -67,11 +78,20 @@ mut:
 	total_bytes                 int
 }
 
-fn (mut s InboundStream) reset() {
+// reset returns the bytes discarded so the association can reopen its window.
+fn (mut s InboundStream) reset() u32 {
+	mut bytes := u32(0)
+	for _, part in s.partial { bytes += u32(part.total_bytes) }
+	for _, part in s.partial_mid { bytes += u32(part.total_bytes) }
+	for _, msg in s.ready { bytes += u32(msg.data.len) }
+	for _, msg in s.ready_mid { bytes += u32(msg.data.len) }
+	s.next_sequence = 0
+	s.next_mid = 0
 	s.partial.clear()
 	s.ready.clear()
 	s.partial_mid.clear()
 	s.ready_mid.clear()
+	return bytes
 }
 
 // accept folds one DATA chunk into the stream and returns any messages that

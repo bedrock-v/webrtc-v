@@ -288,6 +288,9 @@ fn min_u16(a u16, b u16) u16 {
 }
 
 fn (mut a Association) negotiate_extensions(init Init) {
+	a.resets.enabled = init.supports_extension(.reconfig)
+	a.resets.expected = init.initial_tsn
+	a.resets.next = a.my_next_tsn
 	a.interleaving = a.config.message_interleaving && init.supports_extension(.i_data)
 	a.peer_supports_forward_tsn = if a.interleaving {
 		init.supports_extension(.i_forward_tsn)
@@ -298,12 +301,12 @@ fn (mut a Association) negotiate_extensions(init Init) {
 
 fn (a &Association) negotiated_parameters() []Parameter {
 	mut out := []Parameter{}
-	mut extensions := []u8{}
+	mut extensions := [u8(ChunkType.reconfig)]
 	if a.config.partial_reliability {
 		out << Parameter{
 			typ: param_forward_tsn_supported
 		}
-		extensions << [u8(ChunkType.forward_tsn), u8(ChunkType.reconfig)]
+		extensions << u8(ChunkType.forward_tsn)
 	}
 	if a.config.message_interleaving {
 		extensions << u8(ChunkType.i_data)
@@ -311,11 +314,9 @@ fn (a &Association) negotiated_parameters() []Parameter {
 			extensions << u8(ChunkType.i_forward_tsn)
 		}
 	}
-	if extensions.len > 0 {
-		out << Parameter{
-			typ:   param_supported_extensions
-			value: extensions
-		}
+	out << Parameter{
+		typ:   param_supported_extensions
+		value: extensions
 	}
 	return out
 }

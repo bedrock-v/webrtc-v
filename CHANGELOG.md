@@ -11,6 +11,13 @@ breaking changes are listed under **Changed** with a migration note.
 
 ### Added
 
+- Data channels now close by resetting both directions of their SCTP stream
+  (RFC 8831 section 6.7). The channel stays in `closing` until both resets
+  complete. Peers without RE-CONFIG still close locally. Stream identifiers
+  remain reserved for the lifetime of the association.
+- `sctp.Association.reset_stream` requests an outgoing stream reset.
+  `sctp.Message.event` distinguishes application data (`.data`) from reset
+  notifications returned by `recv` and `try_recv`.
 - `PeerConnection.wait_state_change` waits for the connection state to differ
   from the supplied state and returns the latest state. `wait_connected` now
   uses it instead of polling every 5 ms.
