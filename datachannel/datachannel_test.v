@@ -606,3 +606,26 @@ fn test_simultaneous_close_survives_a_lost_reset() {
 	server.close()
 	wait_for_close(mut client, mut server)!
 }
+
+fn test_reset_without_a_channel() {
+	mut endpoints := connect_endpoints()!
+	defer { endpoints.shutdown() }
+	endpoints.client.close()
+	endpoints.server.route(sctp.Message{ stream_identifier: 2, event: .outgoing_reset })
+	endpoints.server.route(sctp.Message{ stream_identifier: 4, event: .reset_denied })
+	assert endpoints.client_association.reset_stream(0)
+	mut incoming := false
+	mut outgoing := false
+	for _ in 0 .. 2 {
+		message := endpoints.client_association.recv(time.second)!
+		assert message.stream_identifier == 0
+		match message.event {
+			.incoming_reset { incoming = true }
+			.outgoing_reset { outgoing = true }
+			else {
+				assert false
+			}
+		}
+	}
+	assert incoming && outgoing
+}

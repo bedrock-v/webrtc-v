@@ -238,6 +238,14 @@ fn (mut m Manager) route(message sctp.Message) {
 	m.mu.lock()
 	mut channel := m.channels[message.stream_identifier] or {
 		m.mu.unlock()
+		// The peer still needs our reset to finish closing even if we
+		// never registered its channel (RFC 8831 section 6.7).
+		if message.event == .incoming_reset {
+			m.association.reset_stream(message.stream_identifier)
+		}
+		if message.event != .data {
+			return
+		}
 		// Data for a stream with no channel. A peer that opens a channel and
 		// sends on it in the same flight can produce this legitimately when the
 		// OPEN is still being processed; there is nothing useful to do but drop
