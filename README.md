@@ -1,5 +1,11 @@
 # webrtc-v
 
+> **This repository is archived.** webrtc is now part of the V
+> standard library as `vlib/webrtc`
+> (https://github.com/vlang/v/tree/master/vlib/webrtc). Use it with
+> `import webrtc` on V from 2026-12-23 or later. Report issues and
+> send pull requests to https://github.com/vlang/v.
+
 A pure [V](https://vlang.io) implementation of the WebRTC protocol stack.
 
 No CGO-style bindings to libwebrtc, no build system to fight. `v install` and
